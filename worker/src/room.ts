@@ -12,6 +12,16 @@ import {
   type RoomSnapshot,
   type ServerMessage,
 } from "../../shared/protocol";
+import {
+  DEFAULT_ROUND_CONFIG,
+  assignNextTeam,
+  balanceTeams,
+  computeBlitzDeltaMs,
+  ensureTeamsPopulated,
+  sanitizeRoundConfig,
+  type RoundConfig,
+  type TeamId,
+} from "../../shared/roundConfig";
 import { BROKER_SINGLETON } from "./broker";
 import { rejectUpgrade } from "./upgrade";
 import { PACK_IDS } from "../../shared/pack-manifest";
@@ -100,6 +110,16 @@ type PersistedRoom = {
   chosenPackId: string | null;
   /** Host's choice at start: does this round grant miss-streak hints. */
   hintsEnabled: boolean;
+  /** Authoritative match settings; lobby-persisted across rematches. */
+  config: RoundConfig;
+  /** Team seats for versus mode; persists across lobby rounds. */
+  teams: Record<string, TeamId>;
+  /** Relay-clock ms when a blitz round expires; null in stopwatch mode. */
+  deadlineAt: number | null;
+  /** Why the round ended; null until victory. */
+  endReason: "cleared" | "timeout" | null;
+  /** Consecutive correct verdicts in blitz mode; drives +5s combo bonus. */
+  blitzStreak: number;
   /** Seed for the victory carry-wheel; persisted so a mid-victory refresh crowns the same player. */
   wheelSeed: number | null;
   startedAt: number | null;
@@ -170,6 +190,11 @@ export class GameRoom extends DurableObject<Env> {
         hintsEnabled: true,
         wheelSeed: null,
         startedAt: null,
+        config: { ...DEFAULT_ROUND_CONFIG },
+        teams: {},
+        deadlineAt: null,
+        endReason: null,
+        blitzStreak: 0,
       };
       await this.persist();
     }
@@ -239,7 +264,29 @@ export class GameRoom extends DurableObject<Env> {
         this.relayCursor(ws, playerId, message.x, message.y);
         break;
       case "start":
-        await this.start(playerId, message.packId, message.order, message.hints);
+        await this.start(
+          playerId,
+          message.packId,
+          message.order,
+          message.hints,
+          (message as { config?: Partial<RoundConfig> }).config,
+        );
+        break;
+      case "set-config":
+        await this.setConfig(playerId, (message as { config: Partial<RoundConfig> }).config);
+        break;
+      case "set-team":
+        await this.setTeam(
+          playerId,
+          (message as { team: TeamId }).team,
+          (message as { targetPlayerId?: string }).targetPlayerId,
+        );
+        break;
+      case "balance-teams":
+        await this.balanceRoster(playerId);
+        break;
+      case "blitz-timeout":
+        await this.resolveTimeoutIfDue();
         break;
       case "verdict":
         await this.verdict(playerId, message.outcome);
@@ -308,8 +355,15 @@ export class GameRoom extends DurableObject<Env> {
       x,
       y,
     } satisfies ServerMessage);
+    const versusActive = this.room?.phase === "playing" && this.room?.config.mode === "versus";
+    const senderTeam = versusActive ? this.room?.teams[playerId] : undefined;
     for (const ws of this.ctx.getWebSockets()) {
       if (ws !== sender && ws.readyState === WebSocket.READY_STATE_OPEN) {
+        if (versusActive && senderTeam) {
+          const attached = ws.deserializeAttachment() as { playerId?: string } | null;
+          const peerId = attached?.playerId ?? null;
+          if (peerId && this.room && this.room.teams[peerId] !== senderTeam) continue;
+        }
         ws.send(encoded);
       }
     }
@@ -356,6 +410,7 @@ export class GameRoom extends DurableObject<Env> {
     }
     room.lobbyVotes = room.lobbyVotes.filter((id) => id !== playerId);
     delete room.packVotes[playerId];
+    delete room.teams[playerId];
     if (Object.keys(room.packVotes).length === 0) {
       room.packVoteDeadline = null;
     }
@@ -411,6 +466,7 @@ export class GameRoom extends DurableObject<Env> {
     // The alarm may have been set to a nomination deadline rather than the
     // regular heartbeat; settle the roll before resuming the cadence.
     await this.resolvePackVotesIfDue();
+    await this.resolveTimeoutIfDue();
     await this.reconcileGhosts();
     if (!this.room) {
       // The last seat turned out to be a ghost; teardown already cleared
@@ -448,6 +504,9 @@ export class GameRoom extends DurableObject<Env> {
     }
     player.avatar = avatar;
     this.sockets.set(playerId, ws);
+    if (room.config.mode === "versus" && room.teams[playerId] !== "red" && room.teams[playerId] !== "blue") {
+      room.teams[playerId] = assignNextTeam(room.teams, room.players.map((p) => p.id));
+    }
 
     const electedHost = room.hostId === null;
     // A page refresh can close the old socket before the new hello arrives,
@@ -481,7 +540,7 @@ export class GameRoom extends DurableObject<Env> {
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) }, ws);
   }
 
-  private async start(hostId: string, packId: unknown, order: unknown, hints: unknown): Promise<void> {
+  private async start(hostId: string, packId: unknown, order: unknown, hints: unknown, rawConfig?: unknown): Promise<void> {
     if (!this.requireHost(hostId)) {
       return;
     }
@@ -520,11 +579,42 @@ export class GameRoom extends DurableObject<Env> {
     room.heat = {};
     room.tallies = {};
     room.foundBy = {};
+    if (rawConfig !== undefined && (typeof rawConfig !== "object" || rawConfig === null)) {
+      this.denyHost(hostId, "invalid config");
+      return;
+    }
+    if (rawConfig !== undefined) {
+      room.config = sanitizeRoundConfig({ ...room.config, ...(rawConfig as Partial<RoundConfig>) }, room.config);
+      room.hintsEnabled = room.config.hints;
+    } else {
+      room.config.hints = hints !== false;
+      room.hintsEnabled = room.config.hints;
+    }
+    // Versus needs two seats; a solo Versus start coerces to co-op.
+    if (room.players.length < 2) {
+      room.config.mode = "coop";
+    }
+    if (room.config.mode === "versus") {
+      ensureTeamsPopulated(room.teams, room.players.map((p) => p.id));
+      const vals = Object.values(room.teams);
+      if (!vals.includes("red") || !vals.includes("blue")) {
+        Object.assign(room.teams, balanceTeams(room.players.map((p) => p.id), () => crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32));
+      }
+    }
     clearBallot(room);
-    room.hintsEnabled = hints !== false;
     room.startedAt = Date.now();
     room.roundHostId = hostId;
-    await this.persist();
+    room.endReason = null;
+    room.blitzStreak = 0;
+    if (room.config.timer === "blitz") {
+      const limitMs = (room.config.timeLimitSec ?? 60) * 1000;
+      room.deadlineAt = room.startedAt + limitMs;
+      await this.persist();
+      await this.armSoonestAlarm(limitMs);
+    } else {
+      room.deadlineAt = null;
+      await this.persist();
+    }
     // The one broadcast that carries the order: every seat's copy for the
     // whole round comes from right here (or their later welcome).
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room, true) });
@@ -550,6 +640,13 @@ export class GameRoom extends DurableObject<Env> {
     }
     if (!room.players.some((p) => p.id === parsed.byPlayer)) {
       this.denyHost(hostId, "unknown player");
+      return;
+    }
+    if (room.phase !== "playing") {
+      return;
+    }
+    if (room.deadlineAt !== null && Date.now() >= room.deadlineAt) {
+      await this.endByTimeout(room);
       return;
     }
     const remaining = Math.max(0, room.order.length - room.found.length);
@@ -584,14 +681,35 @@ export class GameRoom extends DurableObject<Env> {
       }
     }
     room.tallies[parsed.byPlayer] = tally;
-    const verified: GuessOutcome = {
+    let timeDeltaMs: number | undefined;
+    if (room.config.timer === "blitz" && room.deadlineAt !== null) {
+      room.blitzStreak = parsed.correct ? room.blitzStreak + 1 : 0;
+      timeDeltaMs = computeBlitzDeltaMs(parsed.correct, room.blitzStreak);
+      const limitMs = (room.config.timeLimitSec ?? 60) * 1000;
+      const capMs = Math.max(limitMs * 2, 180_000);
+      room.deadlineAt = Math.min(Date.now() + capMs, room.deadlineAt + timeDeltaMs);
+    }
+    // remaining was computed pre-push; restamp after bookkeeping.
+    const stamped: GuessOutcome = {
       featureId: parsed.featureId,
       byPlayer: parsed.byPlayer,
       correct: parsed.correct,
-      remaining,
+      remaining: Math.max(0, room.order.length - room.found.length),
+      ...(timeDeltaMs !== undefined ? { deadlineAt: room.deadlineAt, timeDeltaMs } : {}),
     };
     await this.persist();
-    this.broadcast({ t: "verdict", outcome: verified });
+    this.broadcast({ t: "verdict", outcome: stamped });
+    if (room.config.timer === "blitz" && room.deadlineAt !== null) {
+      if (room.deadlineAt <= Date.now()) {
+        await this.endByTimeout(room);
+        return;
+      }
+      if (timeDeltaMs !== undefined && timeDeltaMs < 0) {
+        await this.armSoonestAlarm(Math.max(100, room.deadlineAt - Date.now()));
+      } else if (timeDeltaMs !== undefined && timeDeltaMs > 0) {
+        await this.armSoonestAlarm(Math.max(100, room.deadlineAt - Date.now()));
+      }
+    }
   }
 
   private async advance(hostId: string, index: unknown): Promise<void> {
@@ -642,6 +760,8 @@ export class GameRoom extends DurableObject<Env> {
     const stampedSeconds =
       room.startedAt !== null ? Math.round((Date.now() - room.startedAt) / 1000) : seconds;
     room.phase = "victory";
+    room.endReason = "cleared";
+    room.deadlineAt = null;
     // The carry wheel must crown the same player on every screen: one relay
     // rolled seed, persisted and fanned out to all clients, beats N local
     // Math.randoms — and survives a refresh mid-victory via the snapshot.
@@ -664,6 +784,8 @@ export class GameRoom extends DurableObject<Env> {
       seconds: stampedSeconds,
       guesses,
       wheelSeed: room.wheelSeed,
+      reason: "cleared",
+      foundCount: room.found.length,
     });
   }
 
@@ -855,10 +977,104 @@ export class GameRoom extends DurableObject<Env> {
     room.startedAt = null;
     room.roundHostId = null;
     clearBallot(room);
-    room.hintsEnabled = true;
+    room.hintsEnabled = room.config.hints;
     room.wheelSeed = null;
+    room.deadlineAt = null;
+    room.endReason = null;
+    room.blitzStreak = 0;
+    room.foundBy = {};
     await this.persist();
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+  }
+
+  private async setConfig(hostId: string, raw: unknown): Promise<void> {
+    if (!this.requireHost(hostId)) return;
+    const room = this.room;
+    if (!room || room.phase !== "lobby") return;
+    if (typeof raw !== "object" || raw === null) {
+      this.denyHost(hostId, "invalid config");
+      return;
+    }
+    room.config = sanitizeRoundConfig({ ...room.config, ...(raw as Partial<RoundConfig>) }, room.config);
+    room.hintsEnabled = room.config.hints;
+    if (room.config.mode === "versus") {
+      ensureTeamsPopulated(room.teams, room.players.map((p) => p.id));
+    }
+    await this.persist();
+    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+  }
+
+  private async setTeam(senderId: string, team: unknown, targetPlayerId?: unknown): Promise<void> {
+    const room = this.room;
+    if (!room || room.phase !== "lobby") return;
+    if (team !== "red" && team !== "blue") {
+      const ws = this.sockets.get(senderId);
+      if (ws) this.sendTo(ws, { t: "rejected", reason: "invalid team" });
+      return;
+    }
+    const target = typeof targetPlayerId === "string" ? targetPlayerId : senderId;
+    if (!room.players.some((p) => p.id === target)) {
+      const ws = this.sockets.get(senderId);
+      if (ws) this.sendTo(ws, { t: "rejected", reason: "unknown player" });
+      return;
+    }
+    if (target !== senderId && room.hostId !== senderId) {
+      const ws = this.sockets.get(senderId);
+      if (ws) this.sendTo(ws, { t: "rejected", reason: "not-host" });
+      return;
+    }
+    room.teams[target] = team;
+    await this.persist();
+    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+  }
+
+  private async balanceRoster(hostId: string): Promise<void> {
+    if (!this.requireHost(hostId)) return;
+    const room = this.room;
+    if (!room || room.phase !== "lobby") return;
+    Object.assign(
+      room.teams,
+      balanceTeams(room.players.map((p) => p.id), () => crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32),
+    );
+    await this.persist();
+    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+  }
+
+  private async resolveTimeoutIfDue(): Promise<void> {
+    const room = this.room;
+    if (!room || room.phase !== "playing" || room.deadlineAt === null) return;
+    if (Date.now() < room.deadlineAt) {
+      await this.armSoonestAlarm(room.deadlineAt - Date.now());
+      return;
+    }
+    await this.endByTimeout(room);
+  }
+
+  private async endByTimeout(room: PersistedRoom): Promise<void> {
+    if (room.phase !== "playing" || room.deadlineAt === null) return;
+    room.phase = "victory";
+    room.endReason = "timeout";
+    room.deadlineAt = null;
+    room.wheelSeed = crypto.getRandomValues(new Uint32Array(1))[0];
+    const stampedSeconds = room.startedAt !== null ? Math.round((Date.now() - room.startedAt) / 1000) : 0;
+    const totalGuesses = Object.values(room.tallies).reduce((s, t) => s + t.correct + t.misses, 0);
+    await this.persist();
+    console.log(JSON.stringify({
+      event: "round_complete",
+      roomId: this.roomId,
+      packId: room.packId,
+      seconds: stampedSeconds,
+      guesses: totalGuesses,
+      reason: "timeout",
+    }));
+    this.broadcast({
+      t: "win",
+      seconds: stampedSeconds,
+      guesses: totalGuesses,
+      wheelSeed: room.wheelSeed,
+      reason: "timeout",
+      foundCount: room.found.length,
+    });
   }
 
   private requireHost(senderId: string): boolean {
@@ -884,7 +1100,26 @@ export class GameRoom extends DurableObject<Env> {
       this.room =
         stored === null
           ? null
-          : { ...emptyBallot(), ...stored, hintsEnabled: stored.hintsEnabled ?? true };
+          : {
+              ...emptyBallot(),
+              ...stored,
+              hintsEnabled: stored.hintsEnabled ?? true,
+              config: sanitizeRoundConfig(
+                (stored as Partial<PersistedRoom>).config ?? {
+                  mode: "coop",
+                  timer: "stopwatch",
+                  hints: stored.hintsEnabled ?? true,
+                },
+                DEFAULT_ROUND_CONFIG,
+              ),
+              teams: (stored as Partial<PersistedRoom>).teams ?? {},
+              deadlineAt: (stored as Partial<PersistedRoom>).deadlineAt ?? null,
+              endReason: (stored as Partial<PersistedRoom>).endReason ?? null,
+              blitzStreak: (stored as Partial<PersistedRoom>).blitzStreak ?? 0,
+            };
+      if (this.room) {
+        this.room.config.hints = this.room.config.hints ?? this.room.hintsEnabled;
+      }
       for (const ws of this.ctx.getWebSockets()) {
         const attached = ws.deserializeAttachment() as SocketAttachment | null;
         if (attached && typeof attached.playerId === "string") {
@@ -935,6 +1170,10 @@ export class GameRoom extends DurableObject<Env> {
         room.orderIndex !== null ? (room.order[room.orderIndex] ?? null) : null,
       startedAt: room.startedAt,
       serverNow: Date.now(),
+      config: { ...room.config },
+      teams: { ...room.teams },
+      deadlineAt: room.deadlineAt,
+      ...(room.endReason !== null ? { endReason: room.endReason } : {}),
     };
   }
 

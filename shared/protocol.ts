@@ -7,6 +7,8 @@ export type Player = {
 
 export type Phase = "lobby" | "playing" | "victory";
 
+export type { GameMode, TeamId, TimerMode, MapModifier, RoundConfig } from "./roundConfig";
+
 export type RoomSnapshot = {
   hostId: string | null;
   players: Player[];
@@ -34,7 +36,7 @@ export type RoomSnapshot = {
   /** Relay-clock ms when the open nominations roll into a random choice. */
   packVoteDeadline?: number;
   /** The rolled winner; clients play the reveal, then the host starts it. */
-  chosenPackId?: string;
+  chosenPackId?: string | null;
   /** Whether the round grants the miss-streak hint; host's choice at start. */
   hintsEnabled?: boolean;
   /** Victory-only: relay-rolled carry-wheel seed, so refreshes crown the same player. */
@@ -48,6 +50,14 @@ export type RoomSnapshot = {
    * devices; absent on pre-serverNow relays, which falls back to local time.
    */
   serverNow?: number;
+  /** Authoritative room match settings; defaults to co-op stopwatch when absent. */
+  config?: import("./roundConfig").RoundConfig;
+  /** Team assignments by player id (used in versus mode; persists across lobby rounds). */
+  teams?: Record<string, import("./roundConfig").TeamId>;
+  /** Relay-clock epoch ms when a blitz round expires; null/absent in stopwatch mode. */
+  deadlineAt?: number | null;
+  /** Victory-only: why the round ended (absent on legacy relays -> "cleared"). */
+  endReason?: "cleared" | "timeout";
 };
 
 export type GuessOutcome = {
@@ -56,6 +66,10 @@ export type GuessOutcome = {
   /** False broadcasts a miss so every client renders it and accuracy stays computable. */
   correct: boolean;
   remaining: number;
+  /** Updated relay-clock deadline after applying blitz hit/miss time delta. */
+  deadlineAt?: number | null;
+  /** Applied blitz clock adjustment in ms (+3000, +5000, -2000) for HUD floaters. */
+  timeDeltaMs?: number;
 };
 
 /**
@@ -69,7 +83,7 @@ export const PONG_MESSAGE: ServerMessage = { t: "pong" };
 export type ClientMessage =
   | { t: "hello"; name: string; avatar?: string | null }
   | { t: "ping" }
-  | { t: "start"; packId: string; order: string[]; hints?: boolean }
+  | { t: "start"; packId: string; order: string[]; hints?: boolean; config?: Partial<import("./roundConfig").RoundConfig> }
   | { t: "guess"; featureId: string }
   | { t: "verdict"; outcome: GuessOutcome }
   | { t: "advance"; index: number }
@@ -83,7 +97,11 @@ export type ClientMessage =
   /** Lobby: nudge the relay to roll nominations whose deadline has passed. */
   | { t: "pack-vote-resolve" }
   /** Pointer position in pack coordinates; relayed live, never stored. */
-  | { t: "cursor"; x: number; y: number };
+  | { t: "cursor"; x: number; y: number }
+  | { t: "set-config"; config: Partial<import("./roundConfig").RoundConfig> }
+  | { t: "set-team"; team: import("./roundConfig").TeamId; targetPlayerId?: string }
+  | { t: "balance-teams" }
+  | { t: "blitz-timeout" };
 
 export type ServerMessage =
   | { t: "welcome"; you: string; snapshot: RoomSnapshot }
@@ -91,7 +109,7 @@ export type ServerMessage =
   | { t: "host"; hostId: string }
   | { t: "guess"; featureId: string; byPlayer: string }
   | { t: "verdict"; outcome: GuessOutcome }
-  | { t: "win"; seconds: number; guesses: number; wheelSeed?: number }
+  | { t: "win"; seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout"; foundCount?: number }
   | { t: "cursor"; byPlayer: string; x: number; y: number }
   | { t: "rejected"; reason: string }
   | { t: "pong" };
