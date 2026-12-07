@@ -23,6 +23,8 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
   prompt.append(el("span", "prompt-label", "Find"));
   const promptName = el("span", "prompt-name", "…");
   prompt.append(promptName);
+  const comboChip = el("span", "combo-chip hidden");
+  prompt.append(comboChip);
   const stats = el("div", "hud-stats");
   const foundStat = el("span", "stat found-stat");
   const timeStat = el("span", "stat time");
@@ -74,6 +76,31 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
   hud.append(hintChip, ticker, zoomControls, top);
   container.append(hud);
 
+  const panHint = el("div", "pan-hint hidden", "Drag to pan · Pinch to zoom");
+  hud.append(panHint);
+  let panHintDismissed = false;
+  let prevStreak = 0;
+  deps.mapView.onViewportCropped((cropped) => {
+    if (cropped && !panHintDismissed && window.matchMedia("(orientation: portrait)").matches) {
+      panHint.classList.remove("hidden");
+    }
+  });
+  deps.mapView.onUserInteract(() => {
+    if (!panHintDismissed) {
+      panHintDismissed = true;
+      panHint.classList.add("hidden");
+    }
+  });
+
+  function triggerShake(): void {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    hud.classList.remove("hud-shake");
+    void hud.offsetWidth;
+    hud.classList.add("hud-shake");
+  }
+
   let lastTarget: string | null = null;
   let lastFoundCount = -1;
 
@@ -102,6 +129,24 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
       setText(accuracyStat, accuracyPercent(state.correct, attempts));
       accuracyStat.classList.toggle("bad", attempts === 0 || state.correct < state.misses);
       accuracyStat.classList.toggle("good", attempts > 0 && state.correct >= state.misses);
+      hintChip.classList.toggle("hidden", !state.hintActive);
+
+      // Combo streak HUD: hidden below x2, golden glow at x5+, pop on growth.
+      if (state.streak >= 2) {
+        setText(comboChip, `🔥 x${state.streak}${state.streak >= 5 ? " ON FIRE" : ""}`);
+        comboChip.classList.remove("hidden");
+        comboChip.classList.toggle("on-fire", state.streak >= 5);
+        if (state.streak > prevStreak) {
+          retrigger(comboChip, "pop");
+        }
+      } else {
+        comboChip.classList.add("hidden");
+        comboChip.classList.remove("on-fire");
+        if (prevStreak >= 2 && state.streak === 0) {
+          triggerShake();
+        }
+      }
+      prevStreak = state.streak;
 
       // Motion cues for the two moments players watch for: a new target
       // sliding in, and the found counter popping when someone scores.

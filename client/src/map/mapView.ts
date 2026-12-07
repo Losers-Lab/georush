@@ -26,7 +26,7 @@ const PRESS_MS = 260;
 const ZOOM_TWEEN_MS = 480;
 const CURSOR_SEND_MS = 150;
 const CURSOR_SEND_MIN_UNITS = 1.5;
-const HELPER_CIRCLE_PX = 18;
+const HELPER_CIRCLE_PX = 22;
 // Upper bound on a click halo's on-screen diameter at extreme zoom, so the
 // world-footprint assists can never paint the whole viewport clickable.
 const HALO_MAX_SCREEN_PX = 90;
@@ -59,7 +59,7 @@ export class MapView {
   private readonly namesById = new Map<string, string>();
   private readonly centroidById = new Map<string, [number, number]>();
   private readonly halos: SVGPathElement[] = [];
-  private readonly helpers = new Map<string, { group: SVGGElement; circle: SVGCircleElement }>();
+  private readonly helpers = new Map<string, { group: SVGGElement; circle: SVGCircleElement; maxWorldR: number }>();
   private readonly badgeGroups = new Map<string, SVGGElement>();
   /** Regions drawn enlarged about their center because they were too small to see. */
   private readonly enlarged = new Set<string>();
@@ -91,8 +91,12 @@ export class MapView {
   private pinch: { dist: number; midX: number; midY: number } | null = null;
   private lastPointer: { x: number; y: number } | null = null;
   private debug = false;
-  private guessHandler: (featureId: string) => void = () => {};
+  private guessHandler: (featureId: string, point: { clientX: number; clientY: number }) => void = () => {};
   private cursorHandler: (x: number, y: number) => void = () => {};
+  private waterTapHandler: () => void = () => {};
+  private viewportCroppedHandler: ((cropped: boolean) => void) | null = null;
+  private userInteractHandler: (() => void) | null = null;
+  private lastCropped: boolean | null = null;
 
   constructor(host: HTMLElement) {
     this.svg = createElement<SVGSVGElement>("svg");
@@ -111,8 +115,20 @@ export class MapView {
     this.debug = new URLSearchParams(window.location.search).has("debug");
   }
 
-  onGuess(handler: (featureId: string) => void): void {
+  onGuess(handler: (featureId: string, point: { clientX: number; clientY: number }) => void): void {
     this.guessHandler = handler;
+  }
+
+  onWaterTap(handler: () => void): void {
+    this.waterTapHandler = handler;
+  }
+
+  onViewportCropped(handler: (cropped: boolean) => void): void {
+    this.viewportCroppedHandler = handler;
+  }
+
+  onUserInteract(handler: () => void): void {
+    this.userInteractHandler = handler;
   }
 
   /** Throttled pointer positions in pack coordinates, emitted while playing. */
@@ -423,6 +439,71 @@ export class MapView {
     if (on && this.targetId !== null && this.isTiny(this.targetId) && !this.userZoomed) {
       this.zoomToRegion(this.targetId, 3, 5);
     }
+    // Off-screen earned-hint pan: the pulsing outline must enter the screen
+    // instead of flashing where nobody looks. Preserves zoom, no slam.
+    if (on && this.targetId !== null && !this.isTiny(this.targetId) && !this.isRegionInView(this.targetId)) {
+      this.panToRegion(this.targetId);
+    }
+  }
+
+  private isRegionInView(id: string): boolean {
+    const center = this.centroidById.get(id);
+    if (!center) {
+      const geo = this.geoById.get(id);
+      if (!geo) {
+        return true;
+      }
+      const [[x0, y0], [x1, y1]] = geo.bounds;
+      return this.worldPointInView((x0 + x1) / 2, (y0 + y1) / 2, 24);
+    }
+    return this.worldPointInView(center[0], center[1], 24);
+  }
+
+  private worldPointInView(wx: number, wy: number, marginPx: number): boolean {
+    const rect = this.svg.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) {
+      return true;
+    }
+    const scale = this.viewScale();
+    const offsetX = (rect.width - this.viewWidth() * scale) / 2;
+    const offsetY = (rect.height - this.viewHeight() * scale) / 2;
+    const vx = wx * this.k + this.tx;
+    const clientX = rect.left + offsetX + (vx + this.viewMarginX) * scale;
+    const clientY = rect.top + offsetY + ((wy * this.k + this.ty) + this.viewMarginY) * scale;
+    return (
+      clientX >= rect.left + marginPx &&
+      clientX <= rect.right - marginPx &&
+      clientY >= rect.top + marginPx &&
+      clientY <= rect.bottom - marginPx
+    );
+  }
+
+  private panToRegion(id: string): void {
+    const center = this.centroidById.get(id);
+    let cx: number;
+    let cy: number;
+    if (center) {
+      cx = center[0];
+      cy = center[1];
+    } else {
+      const geo = this.geoById.get(id);
+      if (!geo) {
+        return;
+      }
+      const [min, max] = geo.bounds;
+      cx = (min[0] + max[0]) / 2;
+      cy = (min[1] + max[1]) / 2;
+    }
+    cx = Math.min(this.width, Math.max(0, cx));
+    cy = Math.min(this.height, Math.max(0, cy));
+    this.tweenView(
+      {
+        k: this.k,
+        tx: this.width / 2 - cx * this.k,
+        ty: this.height / 2 - cy * this.k,
+      },
+      ZOOM_TWEEN_MS,
+    );
   }
 
   setInteractive(on: boolean): void {
@@ -435,6 +516,7 @@ export class MapView {
 
   zoomStep(factor: number): void {
     this.userZoomed = true;
+    this.userInteractHandler?.();
     this.zoomAt(factor, this.width / 2, this.height / 2);
   }
 
@@ -573,6 +655,10 @@ export class MapView {
     this.helpers.clear();
     const layer = createElement<SVGGElement>("g");
     layer.classList.add("helper-layer");
+    const anchors = new Map<string, { x: number; y: number }>();
+    for (const helper of pack.helpers ?? []) {
+      anchors.set(helper.id, { x: helper.anchor.x, y: helper.anchor.y });
+    }
     for (const helper of pack.helpers ?? []) {
       const centroid = this.centroidById.get(helper.id);
       if (!centroid) {
@@ -598,16 +684,33 @@ export class MapView {
       group.append(circle);
 
       layer.append(group);
-      this.helpers.set(helper.id, { group, circle });
+      let maxWorldR = Infinity;
+      if (anchors.size > 1) {
+        let minDist = Infinity;
+        for (const [otherId, other] of anchors) {
+          if (otherId === helper.id) {
+            continue;
+          }
+          const dist = Math.hypot(other.x - helper.anchor.x, other.y - helper.anchor.y);
+          if (dist < minDist) {
+            minDist = dist;
+          }
+        }
+        if (Number.isFinite(minDist)) {
+          maxWorldR = Math.max(6, minDist * 0.46);
+        }
+      }
+      this.helpers.set(helper.id, { group, circle, maxWorldR });
     }
     this.rescaleHelperCircles();
     return layer;
   }
 
   private rescaleHelperCircles(scale = this.viewScale()): void {
-    const r = HELPER_CIRCLE_PX / Math.max(1, scale * this.k);
-    for (const { circle } of this.helpers.values()) {
-      circle.setAttribute("r", String(r));
+    const denom = Math.max(0.5, scale * this.k);
+    const desiredR = HELPER_CIRCLE_PX / denom;
+    for (const { circle, maxWorldR } of this.helpers.values()) {
+      circle.setAttribute("r", String(Math.min(desiredR, maxWorldR)));
     }
   }
 
@@ -782,6 +885,7 @@ export class MapView {
       // two fingers behave like every other map app.
       const [ax, ay] = this.clientToView(this.pinch.midX, this.pinch.midY);
       this.userZoomed = true;
+      this.userInteractHandler?.();
       this.zoomAt(dist / this.pinch.dist, ax, ay);
       const scale = this.viewScale();
       this.tx += (midX - this.pinch.midX) / scale;
@@ -887,14 +991,68 @@ export class MapView {
     }
     this.drag = null;
     this.releaseDrag(event.pointerId);
-    if (drag.moved || !this.interactive) {
+    if (drag.moved) {
+      this.userInteractHandler?.();
       return;
     }
+    if (!this.interactive) {
+      return;
+    }
+    const point = { clientX: event.clientX, clientY: event.clientY };
     const id = regionIdAtPoint(event.clientX, event.clientY);
     if (id !== null) {
-      this.guessHandler(id);
+      this.guessHandler(id, point);
+      return;
     }
+    // Open water: forgiving snap only when unambiguous, else a ripple.
+    const snapped = this.nearbyUniqueRegionId(event.clientX, event.clientY, 8);
+    if (snapped !== null) {
+      this.guessHandler(snapped, point);
+      return;
+    }
+    this.showWaterRipple(event.clientX, event.clientY);
+    this.waterTapHandler();
   };
+
+  private nearbyUniqueRegionId(clientX: number, clientY: number, radiusPx = 8): string | null {
+    if (this.dotPack) {
+      return null;
+    }
+    const found = new Set<string>();
+    for (let i = 0; i < 8; i++) {
+      const angle = (i / 8) * Math.PI * 2;
+      const x = clientX + Math.cos(angle) * radiusPx;
+      const y = clientY + Math.sin(angle) * radiusPx;
+      const id = regionIdAtPoint(x, y);
+      if (id !== null && !this.foundIds.has(id)) {
+        found.add(id);
+        if (found.size > 1) {
+          return null;
+        }
+      }
+    }
+    if (found.size === 1) {
+      const only = [...found][0];
+      return only ?? null;
+    }
+    return null;
+  }
+
+  private showWaterRipple(clientX: number, clientY: number): void {
+    try {
+      const [vx, vy] = this.clientToView(clientX, clientY);
+      const [wx, wy] = this.viewToWorld(vx, vy);
+      const ripple = createElement<SVGCircleElement>("circle");
+      ripple.classList.add("water-ripple");
+      ripple.setAttribute("cx", String(wx));
+      ripple.setAttribute("cy", String(wy));
+      ripple.setAttribute("r", String(6 / Math.max(0.5, this.k)));
+      this.viewport.append(ripple);
+      setTimeout(() => ripple.remove(), 360);
+    } catch {
+      // Ripple is decoration; never break guessing.
+    }
+  }
 
   private onPointerCancel = (event: PointerEvent): void => {
     this.pointers.delete(event.pointerId);
@@ -939,6 +1097,7 @@ export class MapView {
     const delta = event.deltaY * (event.deltaMode === 1 ? LINE_DELTA_PX : 1);
     const [cx, cy] = this.clientToView(event.clientX, event.clientY);
     this.userZoomed = true;
+    this.userInteractHandler?.();
     this.zoomAt(Math.exp(-delta * WHEEL_SENSITIVITY), cx, cy);
   };
 
@@ -999,6 +1158,11 @@ export class MapView {
     this.debugDot?.setAttribute("r", String(4 / this.k));
     this.applyDotScale();
     this.refreshHover("camera");
+    const cropped = this.k > 1.08;
+    if (cropped !== this.lastCropped) {
+      this.lastCropped = cropped;
+      this.viewportCroppedHandler?.(cropped);
+    }
   }
 
   /**

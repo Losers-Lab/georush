@@ -46,6 +46,14 @@ function blip(freq: number, delay: number, duration: number, gain: number): void
   osc.stop(at + duration + 0.05);
 }
 
+const COMBO_NOTES: readonly (readonly [number, number] | readonly [number, number, number])[] = [
+  [660, 880],
+  [740, 988],
+  [831, 1109],
+  [932, 1245],
+  [1047, 1319, 1568],
+];
+
 export const sfx = {
   get muted(): boolean {
     return muted;
@@ -59,9 +67,23 @@ export const sfx = {
     }
     return muted;
   },
-  correct(): void {
-    blip(660, 0, 0.12, 0.07);
-    blip(880, 0.07, 0.14, 0.06);
+  correct(streak = 1): void {
+    const notes = COMBO_NOTES[Math.min(Math.max(streak, 1) - 1, COMBO_NOTES.length - 1)];
+    if (notes.length === 3) {
+      blip(notes[0], 0, 0.12, 0.07);
+      blip(notes[1], 0.07, 0.12, 0.06);
+      blip(notes[2], 0.14, 0.18, 0.06);
+    } else {
+      blip(notes[0], 0, 0.12, 0.07);
+      blip(notes[1], 0.07, 0.14, 0.06);
+    }
+  },
+  comboBreak(): void {
+    blip(220, 0, 0.12, 0.06);
+    blip(145, 0.09, 0.16, 0.05);
+  },
+  waterTap(): void {
+    blip(320, 0, 0.045, 0.018);
   },
   miss(): void {
     blip(150, 0, 0.16, 0.05);

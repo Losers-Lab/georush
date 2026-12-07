@@ -376,6 +376,8 @@ async function boot(): Promise<void> {
         clockOffsetMs: null,
         hintsEnabled: true,
         wheelSeed: null,
+        streak: 0,
+        bestStreak: 0,
         hintActive: false,
         ticker: [],
         win: null,
@@ -399,13 +401,23 @@ async function boot(): Promise<void> {
     }
   }
 
-  const onVerdict = (outcome: GuessOutcome): void => {
+  const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean }): void => {
     if (outcome.correct) {
       mapView.flashCorrect(outcome.featureId);
-      sfx.correct();
+      sfx.correct(meta?.streak ?? 1);
     } else {
       mapView.flashMiss(outcome.featureId);
-      sfx.miss();
+      if ((meta?.brokenStreak ?? 0) >= 2) {
+        sfx.comboBreak();
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          mapHolder.classList.remove("stage-shake");
+          void mapHolder.offsetWidth;
+          mapHolder.classList.add("stage-shake");
+          setTimeout(() => mapHolder.classList.remove("stage-shake"), 260);
+        }
+      } else {
+        sfx.miss();
+      }
     }
   };
 
@@ -602,9 +614,9 @@ async function boot(): Promise<void> {
   bootPanel.textContent = "Connecting…";
   let modeChoiceGithub: HTMLAnchorElement | null = null;
 
-  mapView.onGuess((featureId) => {
+  mapView.onGuess((featureId, point) => {
     mapView.pressFeedback(featureId);
-    revealRegionName(featureId);
+    revealRegionName(featureId, point);
     if (!client.guess(featureId)) {
       // Swallowed locally (already found or already ruled out): acknowledge
       // without scoring so silence never reads as lag.
@@ -613,13 +625,26 @@ async function boot(): Promise<void> {
   });
   window.addEventListener("keydown", (event) => mapView.handleShortcut(event));
   mapView.onLocalCursor((x, y) => client.sendCursor(x, y));
+  mapView.onWaterTap(() => sfx.waterTap());
 
-  function revealRegionName(featureId: string): void {
+  function revealRegionName(featureId: string, point?: { clientX: number; clientY: number }): void {
     const name = currentPack?.pack.features.find((feature) => feature.id === featureId)?.name;
     if (!name) {
       return;
     }
     clickLabel.textContent = name;
+    if (point) {
+      const rect = mapHolder.getBoundingClientRect();
+      clickLabel.style.left = "0px";
+      clickLabel.style.top = "0px";
+      const halfW = clickLabel.offsetWidth / 2 || 60;
+      const x = point.clientX - rect.left;
+      const y = point.clientY - rect.top - 16;
+      const left = Math.min(Math.max(x, halfW + 12), Math.max(halfW + 12, rect.width - halfW - 12));
+      const top = Math.min(Math.max(y, 40), Math.max(40, rect.height - 16));
+      clickLabel.style.left = `${left}px`;
+      clickLabel.style.top = `${top}px`;
+    }
     clickLabel.classList.add("visible");
     if (nameRevealTimer !== null) {
       clearTimeout(nameRevealTimer);

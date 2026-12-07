@@ -84,8 +84,9 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
 
   const scoreboardLabel = el("div", "section-label", "Who carried");
   const scoreList = el("ul", "score-list");
-  const carry = createCarryWheel();
+  let carry: ReturnType<typeof createCarryWheel> | null = null;
   const bestLine = el("p", "victory-best");
+  const streakLine = el("p", "victory-streak hidden");
   let bestRecorded = false;
   let bestImproved = false;
   let bestSeconds: number | null = null;
@@ -124,9 +125,9 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
     sub,
     grid,
     bestLine,
+    streakLine,
     scoreboardLabel,
     scoreList,
-    carry.element,
     againButton,
     mapButton,
     voteButton,
@@ -166,6 +167,12 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       } else {
         bestLine.classList.add("hidden");
       }
+      if (state.bestStreak >= 3) {
+        setText(streakLine, `🔥 Best streak: ${state.bestStreak} in a row`);
+        streakLine.classList.remove("hidden");
+      } else {
+        streakLine.classList.add("hidden");
+      }
       const solo = state.players.length <= 1;
       setText(
         sub,
@@ -187,7 +194,16 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       scoreList.replaceChildren(...ranked.map(({ index }) => scoreRow(state, index)));
       scoreboardLabel.classList.toggle("hidden", solo || ranked.length === 0);
       scoreList.classList.toggle("hidden", solo || ranked.length === 0);
-      carry.update(state);
+      if (!solo) {
+        if (!carry) {
+          carry = createCarryWheel();
+          panel.insertBefore(carry.element, againButton);
+        }
+        carry.update(state);
+      } else {
+        carry?.destroy();
+        carry = null;
+      }
       againButton.classList.toggle("hidden", !state.isHost);
       mapButton.classList.toggle("hidden", !state.isHost);
       const votes = state.lobbyVotes.length;
@@ -201,7 +217,7 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       waitingNote.classList.toggle("hidden", state.isHost || votes > 0);
     },
     destroy(): void {
-      carry.destroy();
+      carry?.destroy();
       panel.remove();
     },
   };

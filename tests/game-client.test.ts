@@ -222,3 +222,144 @@ test("routine snapshots omit the order and the client carries it forward", () =>
   assert.equal(h.states.at(-1)!.orderLength, 0);
   h.client.dispose();
 });
+
+test("pre-verdict double-click suppression sends only one guess frame", () => {
+  const states: GameState[] = [];
+  const outbox: { t: string; featureId?: string }[] = [];
+  const stub = {
+    kind: "local" as const,
+    send: (message: { t: string; featureId?: string }) => {
+      outbox.push(message);
+    },
+    close: () => undefined,
+  };
+  const client = new GameClient(
+    {
+      onState: (state) => states.push(state),
+      onVerdict: () => undefined,
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.connect(stub);
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 0, target: "f1", startedAt: 500 },
+  });
+  outbox.length = 0;
+  assert.equal(client.guess("f9"), true);
+  assert.equal(client.guess("f9"), false);
+  assert.equal(outbox.filter((m) => m.t === "guess").length, 1);
+  // Advancing the target unlocks f9 for the next prompt.
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 1, target: "f2", startedAt: 500 },
+  });
+  outbox.length = 0;
+  assert.equal(client.guess("f9"), true);
+  assert.equal(outbox.filter((m) => m.t === "guess").length, 1);
+  // Host migration unlocks in-flight guesses.
+  assert.equal(client.guess("f8"), true);
+  client.onMessage({ t: "host", hostId: "p2" });
+  // f8 was cleared by the host change, so it can be sent again.
+  assert.equal(client.guess("f8"), true);
+  client.dispose();
+});
+
+test("host-side duplicate miss adjudication emits only one verdict", () => {
+  const states: GameState[] = [];
+  const outbox: { t: string; outcome?: { featureId: string; byPlayer: string; correct: boolean } }[] = [];
+  const stub = {
+    kind: "local" as const,
+    send: (message: { t: string; outcome?: { featureId: string; byPlayer: string; correct: boolean } }) => {
+      outbox.push(message);
+    },
+    close: () => undefined,
+  };
+  const client = new GameClient(
+    {
+      onState: (state) => states.push(state),
+      onVerdict: () => undefined,
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.connect(stub);
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 0, target: "f1", startedAt: 500 },
+  });
+  outbox.length = 0;
+  client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f9" });
+  client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f9" });
+  const verdicts = outbox.filter((m) => m.t === "verdict");
+  assert.equal(verdicts.length, 1);
+  // A second player's miss on the same region still adjudicates normally.
+  outbox.length = 0;
+  client.onMessage({ t: "guess", byPlayer: "p3", featureId: "f9" });
+  assert.equal(outbox.filter((m) => m.t === "verdict").length, 1);
+  client.dispose();
+});
+
+test("combo streak lifecycle increments, breaks, and resets per round", () => {
+  type Meta = { streak: number; brokenStreak: number; fast: boolean };
+  const states: GameState[] = [];
+  const metas: Meta[] = [];
+  const client = new GameClient(
+    {
+      onState: (state) => states.push(state),
+      onVerdict: (_outcome, meta) => metas.push(meta),
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.connect({
+    kind: "local",
+    send: () => undefined,
+    close: () => undefined,
+  });
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 0, target: "f1", startedAt: 500 },
+  });
+  client.onMessage({
+    t: "verdict",
+    outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 },
+  });
+  assert.equal(states.at(-1)!.streak, 1);
+  assert.equal(metas.at(-1)!.streak, 1);
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 1, target: "f2", startedAt: 500 },
+  });
+  client.onMessage({
+    t: "verdict",
+    outcome: { featureId: "f2", byPlayer: "p1", correct: true, remaining: 1 },
+  });
+  assert.equal(states.at(-1)!.streak, 2);
+  assert.equal(states.at(-1)!.bestStreak, 2);
+  assert.equal(metas.at(-1)!.streak, 2);
+  client.onMessage({
+    t: "verdict",
+    outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 1 },
+  });
+  assert.equal(states.at(-1)!.streak, 0);
+  assert.equal(metas.at(-1)!.brokenStreak, 2);
+  // New round resets both streak and best.
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...baseSnapshot, phase: "playing", orderIndex: 0, target: "f1", startedAt: 42_000 },
+  });
+  assert.equal(states.at(-1)!.streak, 0);
+  assert.equal(states.at(-1)!.bestStreak, 0);
+  client.dispose();
+});

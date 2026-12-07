@@ -9,6 +9,12 @@ const NOTICE_MS = 4000;
 const MAX_NAME_LENGTH = 32;
 const TICKER_SIZE = 4;
 
+export type VerdictMeta = {
+  streak: number;
+  brokenStreak: number;
+  fast: boolean;
+};
+
 export type TickerEntry = {
   byPlayer: string;
   featureId: string;
@@ -57,6 +63,8 @@ export type GameState = {
   hintsEnabled: boolean;
   /** Victory-only relay seed for the carry wheel; survives a mid-victory refresh. */
   wheelSeed: number | null;
+  streak: number;
+  bestStreak: number;
   ticker: TickerEntry[];
   win: { seconds: number; guesses: number; wheelSeed?: number } | null;
   scoreboard: ScoreRow[];
@@ -65,7 +73,7 @@ export type GameState = {
 
 export type GameEvents = {
   onState: (state: GameState) => void;
-  onVerdict: (outcome: GuessOutcome) => void;
+  onVerdict: (outcome: GuessOutcome, meta: VerdictMeta) => void;
   onLinkLost: (info: CloseInfo) => void;
   onPeerCursor: (byPlayer: string, x: number, y: number) => void;
 };
@@ -108,6 +116,11 @@ export class GameClient {
   private clockOffset: number | null = null;
   private ticker: TickerEntry[] = [];
   private win: GameState["win"] = null;
+  private streak = 0;
+  private bestStreak = 0;
+  private targetShownAt = Date.now();
+  private pendingGuesses = new Set<string>();
+  private adjudicatedMisses = new Set<string>();
   private notice: GameState["notice"] = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval>;
@@ -180,6 +193,7 @@ export class GameClient {
           this.snapshot = { ...this.snapshot, hostId: message.hostId };
         }
         if (previous !== null && previous !== message.hostId) {
+          this.pendingGuesses.clear();
           const name =
             this.snapshot?.players.find((player) => player.id === message.hostId)?.name ??
             "Someone";
@@ -191,7 +205,6 @@ export class GameClient {
         break;
       }
       case "guess":
-        this.roundGuesses += 1;
         this.adjudicate(message.byPlayer, message.featureId);
         break;
       case "verdict":
@@ -228,6 +241,7 @@ export class GameClient {
     }
     this.connection = null;
     this.connected = false;
+    this.pendingGuesses.clear();
     this.events.onLinkLost(info);
     this.emit();
   };
@@ -312,9 +326,16 @@ export class GameClient {
     }
     // Repeat-clicking a region already ruled out for this target must not
     // flood the relay or tank accuracy; the caller flashes feedback instead.
-    if (snapshot.found.includes(featureId) || this.missedRegions.has(featureId)) {
+    // pendingGuesses closes the <25ms pre-verdict double-click race where two
+    // rapid clicks on the same region both pass the local gate.
+    if (
+      snapshot.found.includes(featureId) ||
+      this.missedRegions.has(featureId) ||
+      this.pendingGuesses.has(featureId)
+    ) {
       return false;
     }
+    this.pendingGuesses.add(featureId);
     this.send({ t: "guess", featureId });
     return true;
   }
@@ -341,8 +362,12 @@ export class GameClient {
     if (snapshot.startedAt !== this.roundKey) {
       this.resetRound();
       this.roundKey = snapshot.startedAt;
+      this.targetShownAt = Date.now();
     } else if (snapshot.orderIndex !== this.lastOrderIndex) {
       this.missedRegions.clear();
+      this.pendingGuesses.clear();
+      this.adjudicatedMisses.clear();
+      this.targetShownAt = Date.now();
     }
     this.lastOrderIndex = snapshot.orderIndex;
     // Heat and tallies are relay-owned: adopting them wholesale keeps
@@ -383,6 +408,11 @@ export class GameClient {
     this.missesByTarget.clear();
     this.foundHeat.clear();
     this.missedRegions.clear();
+    this.pendingGuesses.clear();
+    this.adjudicatedMisses.clear();
+    this.streak = 0;
+    this.bestStreak = 0;
+    this.targetShownAt = Date.now();
     this.foundByRegion = {};
     this.lobbyVotes = [];
     this.packVotes = {};
@@ -413,6 +443,7 @@ export class GameClient {
       // Fast-finger race: the region was solved between this click and its
       // echo. Acknowledge green without touching anyone's score — the relay
       // dedupes found[] and every client treats repeat-corrects as flash-only.
+      this.roundGuesses += 1;
       this.send({
         t: "verdict",
         outcome: {
@@ -425,6 +456,14 @@ export class GameClient {
       return;
     }
     const correct = featureId === target;
+    if (!correct) {
+      const missKey = `${byPlayer}:${featureId}`;
+      if (this.adjudicatedMisses.has(missKey)) {
+        return;
+      }
+      this.adjudicatedMisses.add(missKey);
+    }
+    this.roundGuesses += 1;
     this.send({
       t: "verdict",
       outcome: {
@@ -437,19 +476,27 @@ export class GameClient {
   }
 
   private absorbVerdict(outcome: GuessOutcome): void {
+    this.pendingGuesses.delete(outcome.featureId);
     const snapshot = this.snapshot;
     const alreadyFound = snapshot?.found.includes(outcome.featureId) ?? false;
     if (alreadyFound) {
       if (outcome.correct) {
         // Duplicate ruling from racing clicks: score stays with the first
         // finder, but the late clicker still gets their green flash.
-        this.events.onVerdict(outcome);
+        this.events.onVerdict(outcome, {
+          streak: this.streak,
+          brokenStreak: 0,
+          fast: false,
+        });
       }
       return;
     }
 
     const tally = this.tallies.get(outcome.byPlayer) ?? { correct: 0, misses: 0 };
     if (outcome.correct) {
+      const fast = Date.now() - this.targetShownAt <= 2500;
+      this.streak += 1;
+      this.bestStreak = Math.max(this.bestStreak, this.streak);
       this.correct += 1;
       tally.correct += 1;
       const target = snapshot?.target ?? outcome.featureId;
@@ -458,35 +505,45 @@ export class GameClient {
       if (snapshot) {
         this.snapshot = { ...snapshot, found: [...snapshot.found, outcome.featureId] };
       }
-    } else {
-      this.misses += 1;
+      this.tallies.set(outcome.byPlayer, tally);
+      this.ticker = [
+        { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
+        ...this.ticker,
+      ].slice(0, TICKER_SIZE);
+      this.events.onVerdict(outcome, { streak: this.streak, brokenStreak: 0, fast });
+
+      const next = this.snapshot;
+      if (this.isHost() && next && next.phase === "playing" && outcome.correct) {
+        if (next.found.length >= next.order.length) {
+          this.send({
+            t: "win",
+            seconds: this.elapsedSeconds(),
+            guesses: Math.max(1, this.roundGuesses),
+          });
+        } else {
+          this.send({ t: "advance", index: (next.orderIndex ?? -1) + 1 });
+        }
+      }
+      return;
+    }
+    const brokenStreak = this.streak;
+    this.streak = 0;
+    this.misses += 1;
       tally.misses += 1;
       this.missedRegions.add(outcome.featureId);
       const target = snapshot?.target ?? null;
       if (target !== null) {
         this.missesByTarget.set(target, (this.missesByTarget.get(target) ?? 0) + 1);
       }
-    }
     this.tallies.set(outcome.byPlayer, tally);
 
     this.ticker = [
       { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
       ...this.ticker,
     ].slice(0, TICKER_SIZE);
-    this.events.onVerdict(outcome);
+    this.events.onVerdict(outcome, { streak: 0, brokenStreak, fast: false });
 
-    const next = this.snapshot;
-    if (this.isHost() && next && next.phase === "playing" && outcome.correct) {
-      if (next.found.length >= next.order.length) {
-        this.send({
-          t: "win",
-          seconds: this.elapsedSeconds(),
-          guesses: Math.max(1, this.roundGuesses),
-        });
-      } else {
-        this.send({ t: "advance", index: (next.orderIndex ?? -1) + 1 });
-      }
-    }
+    // Misses never advance the round; only correct verdicts do (handled above).
   }
 
   private isHost(): boolean {
@@ -568,6 +625,8 @@ export class GameClient {
       chosenPackId: this.chosenPackId,
       hintsEnabled: this.hintsEnabled,
       wheelSeed: this.wheelSeed ?? this.win?.wheelSeed ?? null,
+      streak: this.streak,
+      bestStreak: this.bestStreak,
       clockOffsetMs: this.clockOffset,
       hintActive:
         this.hintsEnabled &&

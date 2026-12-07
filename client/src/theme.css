@@ -54,7 +54,7 @@ body {
      into what remains above it. The top keeps only whatever platform chrome
      (Discord header, notches) covers — no HUD up there anymore. */
   --hud-clear-top: max(env(safe-area-inset-top, 0px), var(--chrome-top));
-  --hud-clear-bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  --hud-clear-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
 }
 
 .map-holder {
@@ -228,9 +228,9 @@ body {
 
 .click-label {
   position: absolute;
-  top: 64px;
+  top: 56px;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate(-50%, -100%);
   padding: 7px 16px;
   border-radius: 999px;
   background: rgb(35 39 42 / 0.85);
@@ -242,6 +242,8 @@ body {
   pointer-events: none;
   opacity: 0;
   transition: opacity 180ms ease;
+  white-space: nowrap;
+  z-index: 10;
 }
 
 .click-label.visible {
@@ -385,7 +387,7 @@ body {
 .player-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   padding: 8px 12px;
   border-radius: var(--radius);
   background: rgb(255 255 255 / 0.04);
@@ -394,6 +396,15 @@ body {
 
 .player-row .crown {
   color: var(--accent-light);
+  flex-shrink: 0;
+}
+
+.player-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .player-avatar {
@@ -474,11 +485,14 @@ body {
 }
 
 .player-row .you-tag {
-  margin-left: auto;
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  color: var(--text-muted);
+  color: var(--accent-light);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgb(88 101 242 / 0.22);
+  flex-shrink: 0;
 }
 
 /* The picker scrolls inside a bounded area so the Start control stays
@@ -612,11 +626,16 @@ body {
 /* Vote-to-menu buttons light up once this seat has cast theirs. */
 .menu-btn {
   flex-shrink: 0;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 10px 14px;
 }
 
 .sfx-btn {
   flex-shrink: 0;
-  padding: 8px 10px;
+  padding: 10px;
+  min-height: 44px;
+  min-width: 44px;
 }
 
 .btn-ghost.voted {
@@ -980,10 +999,13 @@ a.btn {
 }
 
 .hud-hint {
-  /* Alone at the top of the column now the prompt bar moved down: keep it
-     below platform chrome and notches. */
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--hud-clear-bottom) + 10px);
+  transform: translateX(-50%);
+  max-width: calc(100vw - 128px);
+  text-align: center;
   align-self: center;
-  margin-top: calc(10px + max(env(safe-area-inset-top, 0px), var(--chrome-top)));
   padding: 7px 14px;
   border-radius: 999px;
   background: rgb(88 101 242 / 0.25);
@@ -1036,15 +1058,15 @@ a.btn {
   right: 16px;
   /* Rides just above the prompt bar so thumbs keep reach without covering
      the target name. */
-  bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(76px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .zoom-controls button {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   border: 1px solid rgb(255 255 255 / 0.12);
   border-radius: var(--radius);
   background: color-mix(in srgb, var(--surface) 90%, transparent);
@@ -1274,9 +1296,113 @@ a.btn {
   border-color: var(--wrong);
 }
 
+.water-ripple {
+  fill: none;
+  stroke: rgb(255 255 255 / 0.7);
+  stroke-width: 2;
+  pointer-events: none;
+  animation: water-ripple 360ms ease-out forwards;
+}
+
+@keyframes water-ripple {
+  from {
+    opacity: 0.8;
+    transform: scale(0.6);
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  to {
+    opacity: 0;
+    transform: scale(2.2);
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+}
+
+.combo-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgb(255 140 0 / 0.22);
+  border: 1px solid rgb(255 170 60 / 0.6);
+  color: #ffcf8a;
+  font-size: 14px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.combo-chip.on-fire {
+  background: rgb(255 140 0 / 0.38);
+  border-color: #ffd35c;
+  color: #ffe9a8;
+  box-shadow: 0 0 12px rgb(255 170 60 / 0.55);
+}
+
+.combo-chip.pop {
+  animation: combo-pop 280ms ease-out;
+}
+
+@keyframes combo-pop {
+  40% {
+    transform: scale(1.18);
+  }
+}
+
+.pan-hint {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--hud-clear-bottom) + 46px);
+  transform: translateX(-50%);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(35 39 42 / 0.9);
+  border: 1px solid rgb(255 255 255 / 0.14);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.pan-hint.hidden {
+  display: none;
+}
+
+.hud-shake {
+  animation: stage-shake 220ms ease-in-out;
+}
+
+.map-holder.stage-shake {
+  animation: stage-shake 220ms ease-in-out;
+}
+
+@keyframes stage-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px); }
+  50% { transform: translateX(3px); }
+  75% { transform: translateX(-3px); }
+}
+
+.victory-streak {
+  margin: 6px 0 0;
+  font-size: 14px;
+  font-weight: 800;
+  color: #ffcf8a;
+}
+
 /* --- Responsive --------------------------------------------------------- */
 
 @media (max-width: 700px) {
+  #app {
+    --hud-clear-bottom: calc(108px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .prompt {
+    flex-basis: 100%;
+    width: 100%;
+  }
+
   .prompt-name {
     font-size: 22px;
   }
@@ -1285,6 +1411,14 @@ a.btn {
     flex-wrap: wrap;
     gap: 8px;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .menu-btn {
+    margin-left: auto;
+  }
+
+  .zoom-controls {
+    bottom: calc(116px + env(safe-area-inset-bottom, 0px));
   }
 
   .pack-grid {
@@ -1320,6 +1454,11 @@ a.btn {
   .toast,
   .prompt-name.swap,
   .stat.pop,
+  .water-ripple,
+  .combo-chip.pop,
+  .pan-hint,
+  .hud-shake,
+  .map-holder.stage-shake,
   .map-holder svg.pack-enter {
     animation: none;
   }

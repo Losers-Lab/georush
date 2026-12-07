@@ -417,9 +417,13 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
       ...state.players.map((player) => {
         const row = el("li", "player-row");
         if (player.isHost) {
-          row.append(el("span", "crown", "♛"));
+          const crown = el("span", "crown", "♛");
+          crown.title = "Host";
+          crown.setAttribute("aria-label", "Host");
+          row.append(crown);
         }
         const avatar = el("span", "player-avatar");
+        avatar.setAttribute("aria-hidden", "true");
         if (player.avatar) {
           const image = document.createElement("img");
           image.src = player.avatar;
@@ -430,7 +434,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
           avatar.textContent = (player.name.trim()[0] ?? "?").toUpperCase();
           avatar.classList.add("initial");
         }
-        row.append(avatar, el("span", undefined, player.name));
+        row.append(avatar, el("span", "player-name", player.name));
         if (player.isYou) {
           row.append(el("span", "you-tag", "YOU"));
         }
