@@ -6,12 +6,14 @@ import type {
   RoomSnapshot,
   ServerMessage,
 } from "../../../shared/protocol";
+import type {
+  RoundConfig,
+} from "../../../shared/roundConfig";
 import {
   DEFAULT_ROUND_CONFIG,
   computeBlitzDeltaMs,
   sanitizeRoundConfig,
-  type RoundConfig,
-} from "../../../shared/roundConfig";
+} from "../../../shared/roundConfig.ts";
 import { dispatchMessage, type Connection, type ConnectionHandlers } from "./connection";
 import { randomSeed } from "../game/shuffle";
 

@@ -13,7 +13,7 @@ import { createDiscordInviteLink, createGithubLink, setExternalLinkOpener } from
 import { createLobbyScreen } from "./ui/lobbyScreen";
 import { createPlayScreen, type PlayScreen } from "./ui/playScreen";
 import { createVictoryScreen } from "./ui/victoryScreen";
-import { DEFAULT_ROUND_CONFIG } from "../../shared/roundConfig";
+import { DEFAULT_ROUND_CONFIG } from "../../shared/roundConfig.ts";
 
 const CLIENT_ID = import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined;
 const NAME_STORAGE_KEY = "georush:name";

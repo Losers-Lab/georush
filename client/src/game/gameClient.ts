@@ -1,10 +1,12 @@
 import type { GuessOutcome, RoomSnapshot, ServerMessage } from "../../../shared/protocol";
+import type {
+  RoundConfig,
+  TeamId,
+} from "../../../shared/roundConfig";
 import {
   DEFAULT_ROUND_CONFIG,
   computeTeamScores,
-  type RoundConfig,
-  type TeamId,
-} from "../../../shared/roundConfig";
+} from "../../../shared/roundConfig.ts";
 import type { MapPack } from "../../../shared/mappack";
 import type { CloseInfo, Connection } from "../net/connection";
 import { randomSeed, seededShuffle } from "./shuffle.ts";

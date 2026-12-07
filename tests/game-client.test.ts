@@ -75,6 +75,7 @@ test("verdicts score finds, misses, and the finder map", () => {
     isYou: true,
     correct: 1,
     misses: 1,
+    team: null,
   });
   h.client.dispose();
 });
@@ -362,4 +363,90 @@ test("combo streak lifecycle increments, breaks, and resets per round", () => {
   assert.equal(states.at(-1)!.streak, 0);
   assert.equal(states.at(-1)!.bestStreak, 0);
   client.dispose();
+});
+
+test("versus config, teams, and scores hydrate from snapshots", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({
+    t: "snapshot",
+    snapshot: {
+      ...baseSnapshot,
+      phase: "playing",
+      orderIndex: 0,
+      target: "f1",
+      startedAt: 500,
+      config: { mode: "versus", timer: "stopwatch", hints: true },
+      teams: { p1: "red" },
+    },
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.config.mode, "versus");
+  assert.equal(last.yourTeam, "red");
+  h.client.dispose();
+});
+
+test("versus streak breaks on enemy steal and enemy misses do not block", () => {
+  const h = harness("Tester");
+  h.send({
+    t: "welcome",
+    you: "p1",
+    snapshot: {
+      ...baseSnapshot,
+      players: [{ id: "p1", name: "A" }, { id: "p2", name: "B" }],
+      phase: "playing",
+      order: ["f1", "f2", "f3"],
+      orderIndex: 0,
+      target: "f1",
+      startedAt: 500,
+      config: { mode: "versus", timer: "stopwatch", hints: true },
+      teams: { p1: "red", p2: "blue" },
+    },
+  });
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(h.states.at(-1)!.streak, 1);
+  // Enemy steal breaks your streak.
+  h.send({ t: "snapshot", snapshot: {
+    ...baseSnapshot,
+    players: [{ id: "p1", name: "A" }, { id: "p2", name: "B" }],
+    phase: "playing", order: ["f1", "f2", "f3"], orderIndex: 1, target: "f2", startedAt: 500,
+    found: ["f1"], foundBy: { f1: "p1" },
+    config: { mode: "versus", timer: "stopwatch", hints: true },
+    teams: { p1: "red", p2: "blue" },
+  }});
+  h.send({ t: "verdict", outcome: { featureId: "f2", byPlayer: "p2", correct: true, remaining: 1 } });
+  const last = h.states.at(-1)!;
+  assert.equal(last.streak, 0);
+  assert.deepEqual(last.teamScores, { red: 1, blue: 1 });
+  h.client.dispose();
+});
+
+test("blitz deadline updates on verdict deltas and timeout wins", () => {
+  const h = harness("Tester");
+  const now = Date.now();
+  h.send({
+    t: "welcome",
+    you: "p1",
+    snapshot: {
+      ...baseSnapshot,
+      phase: "playing",
+      orderIndex: 0,
+      target: "f1",
+      startedAt: now,
+      serverNow: now,
+      config: { mode: "coop", timer: "blitz", timeLimitSec: 60, hints: true },
+      deadlineAt: now + 60000,
+    },
+  });
+  let last = h.states.at(-1)!;
+  assert.ok((last.remainingSeconds ?? 0) <= 60 && (last.remainingSeconds ?? 0) > 50);
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2, deadlineAt: now + 63000, timeDeltaMs: 3000 } });
+  last = h.states.at(-1)!;
+  assert.equal(last.deadlineAt, now + 63000);
+  h.send({ t: "win", seconds: 30, guesses: 5, reason: "timeout", foundCount: 1 });
+  last = h.states.at(-1)!;
+  assert.equal(last.phase, "victory");
+  assert.equal(last.endReason, "timeout");
+  assert.equal(last.foundCountAtEnd, 1);
+  h.client.dispose();
 });
