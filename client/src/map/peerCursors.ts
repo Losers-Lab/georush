@@ -37,11 +37,11 @@ export class PeerCursorLayer {
     }
   }
 
-  upsert(playerId: string, name: string, avatarUrl: string | null, x: number, y: number): void {
+  upsert(playerId: string, name: string, avatarUrl: string | null, x: number, y: number, team?: string | null): void {
     let peer = this.peers.get(playerId);
-    if (!peer || peer.group.dataset.name !== name || peer.group.dataset.avatar !== (avatarUrl ?? "")) {
+    if (!peer || peer.group.dataset.name !== name || peer.group.dataset.avatar !== (avatarUrl ?? "") || peer.group.dataset.team !== (team ?? "")) {
       peer?.group.remove();
-      const group = buildCursorChip(playerId, name, avatarUrl);
+      const group = buildCursorChip(playerId, name, avatarUrl, team ?? null);
       this.layer?.append(group);
       peer = { group, x, y, renderX: x, renderY: y, seenAt: Date.now() };
       this.peers.set(playerId, peer);
@@ -96,9 +96,13 @@ export class PeerCursorLayer {
   }
 }
 
-function buildCursorChip(playerId: string, name: string, avatarUrl: string | null): SVGGElement {
+function buildCursorChip(playerId: string, name: string, avatarUrl: string | null, team?: string | null): SVGGElement {
   const group = createElement<SVGGElement>("g");
   group.classList.add("cursor-chip");
+  if (team === "red" || team === "blue") {
+    group.classList.add(team === "red" ? "team-red" : "team-blue");
+  }
+  group.dataset.team = team ?? "";
   group.dataset.playerId = playerId;
   group.dataset.name = name;
   group.dataset.avatar = avatarUrl ?? "";

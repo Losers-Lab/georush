@@ -1,10 +1,16 @@
 import type { GuessOutcome, RoomSnapshot, ServerMessage } from "../../../shared/protocol";
+import {
+  DEFAULT_ROUND_CONFIG,
+  computeTeamScores,
+  type RoundConfig,
+  type TeamId,
+} from "../../../shared/roundConfig";
 import type { MapPack } from "../../../shared/mappack";
 import type { CloseInfo, Connection } from "../net/connection";
 import { randomSeed, seededShuffle } from "./shuffle.ts";
 
 const HINT_AFTER_MISSES = 3;
-const TICK_MS = 500;
+const TICK_MS = 250;
 const NOTICE_MS = 4000;
 const MAX_NAME_LENGTH = 32;
 const TICKER_SIZE = 4;
@@ -13,6 +19,7 @@ export type VerdictMeta = {
   streak: number;
   brokenStreak: number;
   fast: boolean;
+  timeDeltaMs?: number;
 };
 
 export type TickerEntry = {
@@ -28,6 +35,7 @@ export type ScoreRow = {
   isYou: boolean;
   correct: number;
   misses: number;
+  team: TeamId | null;
 };
 
 export type GameState = {
@@ -35,15 +43,23 @@ export type GameState = {
   connectionKind: Connection["kind"] | null;
   you: string | null;
   name: string;
-  players: { id: string; name: string; avatar: string | null; isHost: boolean; isYou: boolean }[];
+  players: { id: string; name: string; avatar: string | null; isHost: boolean; isYou: boolean; team: TeamId | null }[];
   isHost: boolean;
   packId: string | null;
   orderLength: number;
   foundIds: string[];
   target: string | null;
   elapsedSeconds: number;
+  remainingSeconds: number | null;
   correct: number;
   misses: number;
+  config: RoundConfig;
+  teams: Record<string, TeamId>;
+  yourTeam: TeamId | null;
+  teamScores: { red: number; blue: number };
+  deadlineAt: number | null;
+  endReason: "cleared" | "timeout" | null;
+  foundCountAtEnd: number | null;
   /** Wrong attempts it took to find each region; drives fill-color tiers. */
   missesByRegion: Record<string, number>;
   /** Who found each found region; drives the finder badge on the map. */
@@ -66,7 +82,7 @@ export type GameState = {
   streak: number;
   bestStreak: number;
   ticker: TickerEntry[];
-  win: { seconds: number; guesses: number; wheelSeed?: number } | null;
+  win: { seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout"; foundCount?: number } | null;
   scoreboard: ScoreRow[];
   notice: { text: string; kind: "info" | "error" } | null;
 };
@@ -111,6 +127,12 @@ export class GameClient {
   private chosenPackId: string | null = null;
   private hintsEnabled = true;
   private wheelSeed: number | null = null;
+  private config: RoundConfig = { ...DEFAULT_ROUND_CONFIG };
+  private teams: Record<string, TeamId> = {};
+  private deadlineAt: number | null = null;
+  private endReason: "cleared" | "timeout" | null = null;
+  private foundCountAtEnd: number | null = null;
+  private timeoutNudged = false;
   private tallies = new Map<string, PlayerTally>();
   /** Relay-clock minus local-clock at the last snapshot, so elapsed time survives device clock skew. */
   private clockOffset: number | null = null;
@@ -217,7 +239,9 @@ export class GameClient {
         // crowded rooms.
         return;
       case "win":
-        this.win = { seconds: message.seconds, guesses: message.guesses, wheelSeed: message.wheelSeed };
+        this.win = { seconds: message.seconds, guesses: message.guesses, wheelSeed: message.wheelSeed, reason: message.reason, foundCount: message.foundCount };
+        this.endReason = message.reason ?? "cleared";
+        this.foundCountAtEnd = message.foundCount ?? this.snapshot?.found.length ?? null;
         if (this.snapshot) {
           this.snapshot = { ...this.snapshot, phase: "victory" };
         }
@@ -272,7 +296,7 @@ export class GameClient {
     this.emit();
   }
 
-  startGame(pack: MapPack, hints = true): void {
+  startGame(pack: MapPack, hintsOrConfig: boolean | Partial<RoundConfig> = true): void {
     if (!this.isHost()) {
       return;
     }
@@ -282,7 +306,23 @@ export class GameClient {
       pack.features.map((feature) => feature.id),
       randomSeed(),
     );
-    this.send({ t: "start", packId: pack.packId, order, hints });
+    if (typeof hintsOrConfig === "boolean") {
+      this.send({ t: "start", packId: pack.packId, order, hints: hintsOrConfig });
+    } else {
+      this.send({ t: "start", packId: pack.packId, order, config: hintsOrConfig });
+    }
+  }
+
+  setConfig(partial: Partial<RoundConfig>): void {
+    this.send({ t: "set-config", config: partial });
+  }
+
+  setTeam(team: TeamId, targetPlayerId?: string): void {
+    this.send(targetPlayerId ? { t: "set-team", team, targetPlayerId } : { t: "set-team", team });
+  }
+
+  balanceTeams(): void {
+    this.send({ t: "balance-teams" });
   }
 
   /** Host-only: leave victory (or abort the round) and reopen the map picker. */
@@ -386,6 +426,24 @@ export class GameClient {
     this.packVoteDeadline = snapshot.packVoteDeadline ?? null;
     this.chosenPackId = snapshot.chosenPackId ?? null;
     this.hintsEnabled = snapshot.hintsEnabled ?? true;
+    if (snapshot.config !== undefined) {
+      this.config = { ...DEFAULT_ROUND_CONFIG, ...snapshot.config };
+      this.hintsEnabled = this.config.hints;
+    } else {
+      this.config = { ...DEFAULT_ROUND_CONFIG, hints: this.hintsEnabled };
+    }
+    this.teams = snapshot.teams ? { ...snapshot.teams } : {};
+    if (snapshot.deadlineAt !== undefined) {
+      const prev = this.deadlineAt;
+      this.deadlineAt = snapshot.deadlineAt;
+      if (this.deadlineAt !== null && prev !== null && this.deadlineAt > Date.now() + (this.clockOffset ?? 0)) {
+        this.timeoutNudged = false;
+      }
+      if (this.deadlineAt === null) this.timeoutNudged = false;
+    }
+    if (snapshot.endReason !== undefined) {
+      this.endReason = snapshot.endReason;
+    }
     if (snapshot.wheelSeed !== undefined) {
       this.wheelSeed = snapshot.wheelSeed;
     }
@@ -420,6 +478,10 @@ export class GameClient {
     this.chosenPackId = null;
     this.hintsEnabled = true;
     this.wheelSeed = null;
+    this.deadlineAt = null;
+    this.endReason = null;
+    this.foundCountAtEnd = null;
+    this.timeoutNudged = false;
     this.tallies.clear();
     this.ticker = [];
     this.win = null;
@@ -477,7 +539,13 @@ export class GameClient {
 
   private absorbVerdict(outcome: GuessOutcome): void {
     this.pendingGuesses.delete(outcome.featureId);
+    if (outcome.deadlineAt !== undefined) {
+      this.deadlineAt = outcome.deadlineAt;
+    }
     const snapshot = this.snapshot;
+    const versus = this.config.mode === "versus";
+    const yourTeam = this.you ? (this.teams[this.you] ?? null) : null;
+    const outcomeTeam = this.teams[outcome.byPlayer] ?? null;
     const alreadyFound = snapshot?.found.includes(outcome.featureId) ?? false;
     if (alreadyFound) {
       if (outcome.correct) {
@@ -487,6 +555,7 @@ export class GameClient {
           streak: this.streak,
           brokenStreak: 0,
           fast: false,
+          timeDeltaMs: outcome.timeDeltaMs,
         });
       }
       return;
@@ -495,8 +564,40 @@ export class GameClient {
     const tally = this.tallies.get(outcome.byPlayer) ?? { correct: 0, misses: 0 };
     if (outcome.correct) {
       const fast = Date.now() - this.targetShownAt <= 2500;
-      this.streak += 1;
-      this.bestStreak = Math.max(this.bestStreak, this.streak);
+      if (versus) {
+        const mine = outcome.byPlayer === this.you || (yourTeam !== null && outcomeTeam === yourTeam);
+        if (mine) {
+          this.streak += 1;
+          this.bestStreak = Math.max(this.bestStreak, this.streak);
+        } else {
+          const brokenStreak = this.streak;
+          this.streak = 0;
+          this.tallies.set(outcome.byPlayer, { correct: tally.correct + 1, misses: tally.misses });
+          const target = snapshot?.target ?? outcome.featureId;
+          this.foundHeat.set(outcome.featureId, this.missesByTarget.get(target) ?? 0);
+          this.foundByRegion = { ...this.foundByRegion, [outcome.featureId]: outcome.byPlayer };
+          if (snapshot) {
+            this.snapshot = { ...snapshot, found: [...snapshot.found, outcome.featureId] };
+          }
+          this.ticker = [
+            { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
+            ...this.ticker,
+          ].slice(0, TICKER_SIZE);
+          this.events.onVerdict(outcome, { streak: 0, brokenStreak, fast, timeDeltaMs: outcome.timeDeltaMs });
+          const next = this.snapshot;
+          if (this.isHost() && next && next.phase === "playing" && outcome.correct) {
+            if (next.found.length >= next.order.length) {
+              this.send({ t: "win", seconds: this.elapsedSeconds(), guesses: Math.max(1, this.roundGuesses) });
+            } else {
+              this.send({ t: "advance", index: (next.orderIndex ?? -1) + 1 });
+            }
+          }
+          return;
+        }
+      } else {
+        this.streak += 1;
+        this.bestStreak = Math.max(this.bestStreak, this.streak);
+      }
       this.correct += 1;
       tally.correct += 1;
       const target = snapshot?.target ?? outcome.featureId;
@@ -510,7 +611,7 @@ export class GameClient {
         { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
         ...this.ticker,
       ].slice(0, TICKER_SIZE);
-      this.events.onVerdict(outcome, { streak: this.streak, brokenStreak: 0, fast });
+      this.events.onVerdict(outcome, { streak: this.streak, brokenStreak: 0, fast, timeDeltaMs: outcome.timeDeltaMs });
 
       const next = this.snapshot;
       if (this.isHost() && next && next.phase === "playing" && outcome.correct) {
@@ -527,21 +628,28 @@ export class GameClient {
       return;
     }
     const brokenStreak = this.streak;
-    this.streak = 0;
-    this.misses += 1;
+    if (!versus || outcome.byPlayer === this.you || (yourTeam !== null && outcomeTeam === yourTeam)) {
+      this.streak = 0;
+      this.misses += 1;
       tally.misses += 1;
       this.missedRegions.add(outcome.featureId);
       const target = snapshot?.target ?? null;
       if (target !== null) {
         this.missesByTarget.set(target, (this.missesByTarget.get(target) ?? 0) + 1);
       }
+    } else {
+      const prev = this.streak;
+      this.streak = 0;
+      tally.misses += 1;
+      void prev;
+    }
     this.tallies.set(outcome.byPlayer, tally);
 
     this.ticker = [
       { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
       ...this.ticker,
     ].slice(0, TICKER_SIZE);
-    this.events.onVerdict(outcome, { streak: 0, brokenStreak, fast: false });
+    this.events.onVerdict(outcome, { streak: 0, brokenStreak, fast: false, timeDeltaMs: outcome.timeDeltaMs });
 
     // Misses never advance the round; only correct verdicts do (handled above).
   }
@@ -559,8 +667,26 @@ export class GameClient {
     return Math.max(0, Math.round((now - startedAt) / 1000));
   }
 
+  private remainingSeconds(): number | null {
+    if (this.config.timer !== "blitz" || this.deadlineAt === null) return null;
+    const now = Date.now() + (this.clockOffset ?? 0);
+    return Math.max(0, Math.ceil((this.deadlineAt - now) / 1000));
+  }
+
   private onTick(): void {
     if (this.snapshot?.phase === "playing") {
+      if (
+        this.config.timer === "blitz" &&
+        this.deadlineAt !== null &&
+        this.isHost() &&
+        !this.timeoutNudged
+      ) {
+        const now = Date.now() + (this.clockOffset ?? 0);
+        if (now >= this.deadlineAt) {
+          this.timeoutNudged = true;
+          this.send({ t: "blitz-timeout" });
+        }
+      }
       this.emit();
     }
   }
@@ -597,6 +723,8 @@ export class GameClient {
     this.emitPending = false;
     const snapshot = this.snapshot;
     const target = snapshot?.target ?? null;
+    const yourTeam = this.you ? (this.teams[this.you] ?? null) : null;
+    const teamScores = computeTeamScores(snapshot?.found ?? [], this.foundByRegion, this.teams);
     this.events.onState({
       phase: snapshot?.phase ?? "boot",
       connectionKind: this.connection?.kind ?? null,
@@ -608,6 +736,7 @@ export class GameClient {
         avatar: player.avatar ?? null,
         isHost: player.id === snapshot?.hostId,
         isYou: player.id === this.you,
+        team: this.teams[player.id] ?? null,
       })),
       isHost: this.isHost(),
       packId: snapshot?.packId ?? null,
@@ -615,8 +744,16 @@ export class GameClient {
       foundIds: snapshot?.found ?? [],
       target,
       elapsedSeconds: this.elapsedSeconds(),
+      remainingSeconds: this.remainingSeconds(),
       correct: this.correct,
       misses: this.misses,
+      config: { ...this.config },
+      teams: { ...this.teams },
+      yourTeam,
+      teamScores,
+      deadlineAt: this.deadlineAt,
+      endReason: this.endReason,
+      foundCountAtEnd: this.foundCountAtEnd,
       missesByRegion: Object.fromEntries(this.foundHeat),
       foundBy: this.foundByRegion,
       lobbyVotes: this.lobbyVotes,
@@ -643,6 +780,7 @@ export class GameClient {
           isYou: player.id === this.you,
           correct: tally.correct,
           misses: tally.misses,
+          team: this.teams[player.id] ?? null,
         };
       }),
       notice: this.notice,

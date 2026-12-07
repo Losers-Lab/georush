@@ -112,7 +112,50 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   const signInWarning = deps.signInNotice ? el("p", "lobby-warning", deps.signInNotice) : null;
 
   const playersLabel = el("div", "section-label", "In this room");
+  const balanceBtn = el("button", "balance-btn hidden");
+  balanceBtn.type = "button";
+  balanceBtn.textContent = "🔀 Balance teams";
+  balanceBtn.addEventListener("click", () => deps.client.balanceTeams());
+  const playersHead = el("div", "players-head");
+  playersHead.append(playersLabel, balanceBtn);
+  playersHead.style.display = "flex";
+  playersHead.style.alignItems = "center";
+  playersHead.style.justifyContent = "space-between";
   const playerList = el("ul", "player-list");
+  const configLabel = el("div", "section-label", "Match settings");
+  const configBar = el("div", "config-bar");
+  const modeRow = el("div", "config-row");
+  modeRow.append(el("div", "config-label", "Mode"));
+  const modeSeg = el("div", "segmented");
+  const coopBtn = el("button", "seg-btn");
+  coopBtn.type = "button";
+  coopBtn.textContent = "Co-op";
+  const versusBtn = el("button", "seg-btn");
+  versusBtn.type = "button";
+  versusBtn.textContent = "⚔️ Team Versus";
+  modeSeg.append(coopBtn, versusBtn);
+  modeRow.append(modeSeg);
+  const clockRow = el("div", "config-row");
+  clockRow.append(el("div", "config-label", "Clock"));
+  const clockSeg = el("div", "segmented");
+  const stopBtn = el("button", "seg-btn");
+  stopBtn.type = "button";
+  stopBtn.textContent = "⏱ Stopwatch";
+  const blitz60Btn = el("button", "seg-btn");
+  blitz60Btn.type = "button";
+  blitz60Btn.textContent = "⚡ Blitz 60s";
+  const blitz90Btn = el("button", "seg-btn");
+  blitz90Btn.type = "button";
+  blitz90Btn.textContent = "⚡ Blitz 90s";
+  clockSeg.append(stopBtn, blitz60Btn, blitz90Btn);
+  clockRow.append(clockSeg);
+  const configSummary = el("p", "config-summary hidden");
+  configBar.append(modeRow, clockRow, configSummary);
+  coopBtn.addEventListener("click", () => deps.client.setConfig({ mode: "coop" }));
+  versusBtn.addEventListener("click", () => deps.client.setConfig({ mode: "versus" }));
+  stopBtn.addEventListener("click", () => deps.client.setConfig({ timer: "stopwatch" }));
+  blitz60Btn.addEventListener("click", () => deps.client.setConfig({ timer: "blitz", timeLimitSec: 60 }));
+  blitz90Btn.addEventListener("click", () => deps.client.setConfig({ timer: "blitz", timeLimitSec: 90 }));
 
   // Packs render as labeled sections inside one scrollable area, so the
   // picker scales to dozens of packs while Start stays on screen.
@@ -208,7 +251,12 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   startButton.type = "button";
   const startWith = async (packId: string): Promise<void> => {
     const loaded = await deps.store.load(packId);
-    deps.client.startGame(loaded.pack, hintsCheck.checked);
+    const cfg = lastState?.config;
+    if (cfg) {
+      deps.client.startGame(loaded.pack, { mode: cfg.mode, timer: cfg.timer, timeLimitSec: cfg.timeLimitSec, hints: hintsCheck.checked });
+    } else {
+      deps.client.startGame(loaded.pack, hintsCheck.checked);
+    }
   };
   // Host's call: some rooms want the hint chip, purists want the raw map.
   const hintsToggle = el("label", "hint-toggle");
@@ -216,6 +264,9 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   hintsCheck.type = "checkbox";
   hintsCheck.checked = true;
   hintsToggle.append(hintsCheck, el("span", undefined, "Show hints after 3 misses"));
+  hintsCheck.addEventListener("change", () => {
+    deps.client.setConfig({ hints: hintsCheck.checked });
+  });
   startButton.addEventListener("click", async () => {
     if (!selectedPackId) {
       return;
@@ -251,8 +302,10 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     heading,
     ...(signInWarning ? [signInWarning] : []),
     ...nameSection,
-    playersLabel,
+    playersHead,
     playerList,
+    configLabel,
+    configBar,
     packsLabel,
     searchInput,
     packScroller,
@@ -303,7 +356,11 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
         }
         void deps.store
           .load(packId)
-          .then((loaded) => deps.client.startGame(loaded.pack, hintsCheck.checked))
+          .then((loaded) => {
+            const cfg = lastState?.config;
+            if (cfg) deps.client.startGame(loaded.pack, { mode: cfg.mode, timer: cfg.timer, timeLimitSec: cfg.timeLimitSec, hints: hintsCheck.checked });
+            else deps.client.startGame(loaded.pack, hintsCheck.checked);
+          })
           .catch(() => {
             // The chosen pack won't load (stale client, bad id): hand the
             // room back to the host instead of stranding everyone behind
@@ -413,6 +470,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   }
 
   function renderPlayers(state: GameState): void {
+    const versus = state.config.mode === "versus";
     playerList.replaceChildren(
       ...state.players.map((player) => {
         const row = el("li", "player-row");
@@ -421,6 +479,23 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
           crown.title = "Host";
           crown.setAttribute("aria-label", "Host");
           row.append(crown);
+        }
+        if (versus) {
+          const team = state.teams[player.id] ?? "red";
+          const pill = el("button", team === "red" ? "team-pill red" : "team-pill blue");
+          pill.type = "button";
+          pill.textContent = team === "red" ? "🔴 Red" : "🔵 Blue";
+          const clickable = player.isYou || state.isHost;
+          pill.disabled = !clickable;
+          if (clickable) {
+            pill.title = "Switch team";
+            pill.addEventListener("click", () => {
+              deps.client.setTeam(team === "red" ? "blue" : "red", player.id);
+            });
+          } else {
+            pill.title = state.teams[player.id] ? (team === "red" ? "Red team" : "Blue team") : "";
+          }
+          row.append(pill);
         }
         const avatar = el("span", "player-avatar");
         avatar.setAttribute("aria-hidden", "true");
@@ -460,6 +535,45 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
 
   const rollTimer = setInterval(() => tickRoll(), 400);
 
+  function updateConfig(state: GameState): void {
+    const versus = state.config.mode === "versus";
+    const blitz = state.config.timer === "blitz";
+    const limit = state.config.timeLimitSec ?? 60;
+    const isHost = state.isHost;
+    const canVersus = state.players.length >= 2 || !state.connectionKind || state.connectionKind !== "local" ? state.players.length >= 2 : false;
+    coopBtn.classList.toggle("active", !versus);
+    versusBtn.classList.toggle("active", versus);
+    versusBtn.disabled = !isHost || (state.players.length < 2 && state.connectionKind !== null);
+    versusBtn.title = state.players.length < 2 ? "Needs 2+ players" : "";
+    coopBtn.disabled = !isHost;
+    stopBtn.classList.toggle("active", !blitz);
+    blitz60Btn.classList.toggle("active", blitz && limit === 60);
+    blitz90Btn.classList.toggle("active", blitz && limit === 90);
+    stopBtn.disabled = !isHost;
+    blitz60Btn.disabled = !isHost;
+    blitz90Btn.disabled = !isHost;
+    void canVersus;
+    modeRow.classList.toggle("hidden", false);
+    clockRow.classList.toggle("hidden", false);
+    if (!isHost) {
+      configSummary.classList.remove("hidden");
+      const hintsTxt = state.config.hints ? "Hints On" : "Hints Off";
+      const modeTxt = versus ? "⚔️ Team Versus" : "Co-op";
+      const clockTxt = blitz ? `⚡ Blitz ${limit}s` : "⏱ Stopwatch";
+      setText(configSummary, `${modeTxt} · ${clockTxt} · ${hintsTxt}`);
+      modeSeg.classList.add("hidden");
+      clockSeg.classList.add("hidden");
+    } else {
+      configSummary.classList.add("hidden");
+      modeSeg.classList.remove("hidden");
+      clockSeg.classList.remove("hidden");
+    }
+    if (document.activeElement !== hintsCheck) {
+      hintsCheck.checked = state.config.hints;
+    }
+    balanceBtn.classList.toggle("hidden", !isHost || !versus);
+  }
+
   return {
     update(state: GameState): void {
       lastState = state;
@@ -468,6 +582,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
       chip.classList.toggle("live", !solo && state.phase !== "boot");
       setText(chip, solo ? "Solo room" : "Live room");
       renderPlayers(state);
+      updateConfig(state);
       if (!deps.identityLocked && document.activeElement !== nameInput) {
         nameInput.value = deps.client.playerName;
       }

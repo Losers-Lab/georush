@@ -15,8 +15,17 @@ export type PlayDeps = {
  * accuracy), hint chip after repeated misses, recent-hits ticker, zoom pad.
  * The map itself fills the screen behind it.
  */
-export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen {
+export type PlayScreen = Screen & { showTimeDelta(deltaMs: number): void };
+export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlayScreen {
   const hud = el("div", "hud");
+  const versusBar = el("div", "versus-bar hidden");
+  const redSide = el("span", "versus-side red");
+  const track = el("div", "versus-track");
+  const redFill = el("div", "versus-fill red");
+  const blueFill = el("div", "versus-fill blue");
+  track.append(redFill, blueFill);
+  const blueSide = el("span", "versus-side blue");
+  versusBar.append(redSide, track, blueSide);
 
   const top = el("div", "hud-top");
   const prompt = el("div", "prompt");
@@ -73,7 +82,7 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
   // Prompt bar lives at the BOTTOM of the stack: mobile embeds lose the top
   // of the viewport to platform chrome, and the target name is the one thing
   // every player must always see.
-  hud.append(hintChip, ticker, zoomControls, top);
+  hud.append(versusBar, hintChip, ticker, zoomControls, top);
   container.append(hud);
 
   const panHint = el("div", "pan-hint hidden", "Drag to pan · Pinch to zoom");
@@ -119,12 +128,54 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
     return state.players.find((player) => player.id === id)?.name ?? "Someone";
   }
 
+  let lastHeartbeatSec: number | null = null;
+  function showTimeDelta(deltaMs: number): void {
+    const pill = el("span", deltaMs > 4000 ? "time-delta combo" : deltaMs > 0 ? "time-delta bonus" : "time-delta penalty");
+    pill.textContent = deltaMs > 0 ? `+${Math.round(deltaMs / 1000)}s` : `${Math.round(deltaMs / 1000)}s`;
+    const host = timeStat.parentElement ?? timeStat;
+    host.style.position = "relative";
+    host.append(pill);
+    setTimeout(() => pill.remove(), 780);
+  }
+
   return {
+    showTimeDelta,
     update(state: GameState): void {
       const pack = deps.packOf();
+      const versus = state.config.mode === "versus";
+      const blitz = state.config.timer === "blitz";
+      hud.classList.toggle("versus", versus);
+      versusBar.classList.toggle("hidden", !versus);
+      if (versus) {
+        const red = state.teamScores.red;
+        const blue = state.teamScores.blue;
+        const total = Math.max(1, red + blue);
+        redFill.style.width = red + blue === 0 ? "50%" : `${(red / total) * 100}%`;
+        blueFill.style.width = red + blue === 0 ? "50%" : `${(blue / total) * 100}%`;
+        setText(redSide, `🔴 Red `);
+        const rs = el("strong", undefined, String(red));
+        redSide.replaceChildren(document.createTextNode("🔴 Red "), rs);
+        blueSide.replaceChildren();
+        const bs = el("strong", undefined, String(blue));
+        blueSide.append(bs, document.createTextNode(" Blue 🔵"));
+        redSide.classList.toggle("mine", state.yourTeam === "red");
+        blueSide.classList.toggle("mine", state.yourTeam === "blue");
+      }
       setText(promptName, state.target !== null ? featureName(pack, state.target) : "…");
       setText(foundStat, `${state.foundIds.length} / ${state.orderLength}`);
-      setText(timeStat, formatClock(state.elapsedSeconds));
+      const secs = blitz ? (state.remainingSeconds ?? 0) : state.elapsedSeconds;
+      setText(timeStat, formatClock(secs));
+      const urgent = blitz && state.remainingSeconds !== null && state.remainingSeconds <= 10 && state.remainingSeconds > 0;
+      timeStat.classList.toggle("urgent", !!urgent);
+      if (blitz && state.remainingSeconds !== null) {
+        if (lastHeartbeatSec !== state.remainingSeconds && state.remainingSeconds <= 10 && state.remainingSeconds > 0) {
+          lastHeartbeatSec = state.remainingSeconds;
+          sfx.heartbeat(state.remainingSeconds);
+        }
+        if (state.remainingSeconds > 10) lastHeartbeatSec = null;
+      } else {
+        lastHeartbeatSec = null;
+      }
       const attempts = state.correct + state.misses;
       setText(accuracyStat, accuracyPercent(state.correct, attempts));
       accuracyStat.classList.toggle("bad", attempts === 0 || state.correct < state.misses);
@@ -171,7 +222,12 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): Screen
             "div",
             `ticker-row ${entry.correct ? "good" : "bad"}`,
           );
-          const who = el("span", "who", playerName(state, entry.byPlayer));
+          const entryTeam = state.teams[entry.byPlayer] ?? null;
+          const who = el(
+            "span",
+            state.config.mode === "versus" && entryTeam ? `who team-${entryTeam}` : "who",
+            playerName(state, entry.byPlayer),
+          );
           const what = el(
             "span",
             "what",

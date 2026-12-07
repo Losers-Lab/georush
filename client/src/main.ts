@@ -11,8 +11,9 @@ import { el, type Screen } from "./ui/dom";
 import { sfx } from "./audio/sfx";
 import { createDiscordInviteLink, createGithubLink, setExternalLinkOpener } from "./ui/linkButtons";
 import { createLobbyScreen } from "./ui/lobbyScreen";
-import { createPlayScreen } from "./ui/playScreen";
+import { createPlayScreen, type PlayScreen } from "./ui/playScreen";
 import { createVictoryScreen } from "./ui/victoryScreen";
+import { DEFAULT_ROUND_CONFIG } from "../../shared/roundConfig";
 
 const CLIENT_ID = import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined;
 const NAME_STORAGE_KEY = "georush:name";
@@ -383,6 +384,14 @@ async function boot(): Promise<void> {
         win: null,
         scoreboard: [],
         notice: null,
+        config: { ...DEFAULT_ROUND_CONFIG },
+        teams: {},
+        yourTeam: null,
+        teamScores: { red: 0, blue: 0 },
+        deadlineAt: null,
+        remainingSeconds: null,
+        endReason: null,
+        foundCountAtEnd: null,
       }
     );
   }
@@ -394,14 +403,23 @@ async function boot(): Promise<void> {
     }
     try {
       const loaded = await store.load(packId);
-      client.startGame(loaded.pack, lastState?.hintsEnabled ?? true);
+      const cfg = lastState?.config;
+      if (cfg) {
+        client.startGame(loaded.pack, { mode: cfg.mode, timer: cfg.timer, timeLimitSec: cfg.timeLimitSec, hints: lastState?.hintsEnabled ?? cfg.hints });
+      } else {
+        client.startGame(loaded.pack, lastState?.hintsEnabled ?? true);
+      }
     } catch {
       // Swallowed here so the victory button's finally-driven re-enable isn't
       // followed by an unhandled rejection; a fresh click retries.
     }
   }
 
-  const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean }): void => {
+  const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean; timeDeltaMs?: number }): void => {
+    if (lastState?.config.timer === "blitz" && meta?.timeDeltaMs !== undefined && meta.timeDeltaMs !== 0) {
+      const scr = currentScreen as PlayScreen | null;
+      (scr as { showTimeDelta?: (d: number) => void } | null)?.showTimeDelta?.(meta.timeDeltaMs);
+    }
     if (outcome.correct) {
       mapView.flashCorrect(outcome.featureId);
       sfx.correct(meta?.streak ?? 1);
@@ -433,7 +451,7 @@ async function boot(): Promise<void> {
     const playersById = new Map(
       state.players.map((player) => [player.id, { name: player.name, avatar: player.avatar }]),
     );
-    mapView.setFound(state.foundIds, state.missesByRegion, state.foundBy, playersById);
+    mapView.setFound(state.foundIds, state.missesByRegion, state.foundBy, playersById, state.config.mode, state.teams);
     mapView.setTarget(state.target);
     mapView.setHint(state.hintActive);
     mapView.setInteractive(state.phase === "playing");
@@ -526,7 +544,7 @@ async function boot(): Promise<void> {
       onPeerCursor: (playerId, x, y) => {
         const player = lastState?.players.find((candidate) => candidate.id === playerId);
         if (player) {
-          mapView.updatePeerCursor(playerId, player.name, player.avatar, x, y);
+          mapView.updatePeerCursor(playerId, player.name, player.avatar, x, y, (lastState?.teams as Record<string, string> | undefined)?.[playerId] ?? (player as { team?: string | null }).team ?? null);
         }
       },
     },

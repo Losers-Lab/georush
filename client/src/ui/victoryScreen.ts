@@ -1,7 +1,7 @@
 import type { GameClient, GameState } from "../game/gameClient";
 import { accuracyPercent, el, formatClock, setText, type Screen } from "./dom";
 import { createCarryWheel } from "./carryWheel";
-import { launchConfetti } from "./confetti";
+import { BLUE_CONFETTI, RED_CONFETTI, launchConfetti } from "./confetti";
 import { sfx } from "../audio/sfx";
 
 const BEST_PREFIX = "georush:best:";
@@ -47,7 +47,7 @@ function scoreRow(state: GameState, index: number): HTMLElement {
     avatar.textContent = (row.name.trim()[0] ?? "?").toUpperCase();
     avatar.classList.add("initial");
   }
-  const name = el("span", "score-name", `${row.name}${row.isYou ? " (you)" : ""}`);
+  const name = el("span", "score-name", `${row.name}${row.isYou ? " (you)" : ""}${row.team ? (row.team === "red" ? " 🔴" : " 🔵") : ""}`);
   const stats = el("span", "score-stats");
   const total = row.correct + row.misses;
   stats.append(
@@ -65,8 +65,7 @@ function scoreRow(state: GameState, index: number): HTMLElement {
  */
 export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): Screen {
   const panel = el("div", "panel victory-panel");
-  launchConfetti();
-  sfx.win();
+  let celebrated = false;
   const title = el("h2", "victory-title", "Map cleared!");
   const sub = el("p", "victory-sub");
 
@@ -85,6 +84,7 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
   const scoreboardLabel = el("div", "section-label", "Who carried");
   const scoreList = el("ul", "score-list");
   let carry: ReturnType<typeof createCarryWheel> | null = null;
+  let carryTeam: string | null = null;
   const bestLine = el("p", "victory-best");
   const streakLine = el("p", "victory-streak hidden");
   let bestRecorded = false;
@@ -135,25 +135,97 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
   );
   container.append(panel);
 
+  function celebrate(state: GameState): void {
+    if (celebrated) return;
+    celebrated = true;
+    const versus = state.config.mode === "versus";
+    const timeout = (state.win?.reason ?? state.endReason) === "timeout";
+    if (versus) {
+      const red = state.teamScores.red;
+      const blue = state.teamScores.blue;
+      if (red === blue) {
+        sfx.timesUp();
+      } else if (red > blue) {
+        launchConfetti(3200, RED_CONFETTI);
+        sfx.win();
+      } else {
+        launchConfetti(3200, BLUE_CONFETTI);
+        sfx.win();
+      }
+    } else if (timeout) {
+      sfx.timesUp();
+    } else {
+      launchConfetti();
+      sfx.win();
+    }
+  }
+
   return {
     update(state: GameState): void {
+      celebrate(state);
+      const versus = state.config.mode === "versus";
+      const timeout = (state.win?.reason ?? state.endReason) === "timeout";
+      if (versus) {
+        const red = state.teamScores.red;
+        const blue = state.teamScores.blue;
+        if (red > blue) setText(title, "🔴 Red Team Wins!");
+        else if (blue > red) setText(title, "🔵 Blue Team Wins!");
+        else setText(title, "🤝 Tie Game!");
+        setText(sub, `${red} — ${blue}`);
+      }
       const seconds = state.win?.seconds ?? state.elapsedSeconds;
-      setText(timeValue, formatClock(seconds));
+      const clearedCount = state.win?.foundCount ?? state.foundCountAtEnd ?? state.foundIds.length;
+      if (!versus && timeout) {
+        setText(timeValue, `${clearedCount}/${state.orderLength}`);
+        const lbl = timeCell.querySelector(".label");
+        if (lbl) lbl.textContent = "Cleared";
+        setText(sub, `Time's up — Blitz ended, ${clearedCount} of ${state.orderLength} cleared!`);
+      } else {
+        setText(timeValue, formatClock(seconds));
+        const lbl = timeCell.querySelector(".label");
+        if (lbl) lbl.textContent = "Time";
+        if (!versus && state.config.timer === "blitz") {
+          setText(sub, `Blitz cleared with ⚡ ${state.remainingSeconds ?? 0}s to spare!`);
+        }
+      }
       setText(guessValue, String(state.win?.guesses ?? state.correct + state.misses));
       setText(
         accuracyValue,
         accuracyPercent(state.correct, state.correct + state.misses),
       );
       // Personal best: recorded once per victory from the relay-stamped time.
+      // Blitz cleared stores under its own blitz key; timeouts never touch stopwatch bests.
       if (!bestRecorded && state.win && state.packId) {
         bestRecorded = true;
-        const previous = loadBest(state.packId);
-        bestImproved = previous === null || seconds < previous;
-        if (bestImproved) {
-          saveBest(state.packId, seconds);
-          bestSeconds = seconds;
+        const isBlitz = state.config.timer === "blitz";
+        if (isBlitz) {
+          if (!timeout) {
+            const key = `georush:blitz-best:${state.packId}:${state.config.timeLimitSec ?? 60}`;
+            let previous: number | null = null;
+            try {
+              const s = localStorage.getItem(key);
+              previous = s === null ? null : Number(s);
+            } catch { previous = null; }
+            if (previous === null || seconds < previous) {
+              try { localStorage.setItem(key, String(seconds)); } catch {}
+              bestSeconds = seconds;
+              bestImproved = true;
+            } else {
+              bestSeconds = previous;
+              bestImproved = false;
+            }
+          } else {
+            bestSeconds = null;
+          }
         } else {
-          bestSeconds = previous;
+          const previous = loadBest(state.packId);
+          bestImproved = previous === null || seconds < previous;
+          if (bestImproved) {
+            saveBest(state.packId, seconds);
+            bestSeconds = seconds;
+          } else {
+            bestSeconds = previous;
+          }
         }
       }
       if (bestRecorded && bestSeconds !== null) {
@@ -173,13 +245,19 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       } else {
         streakLine.classList.add("hidden");
       }
-      const solo = state.players.length <= 1;
-      setText(
-        sub,
-        solo
-          ? "Solo run complete. Try beating this time."
-          : `${state.players.map((player) => player.name).join(", ")} cleared it together.`,
-      );
+      if (!versus) {
+        const solo = state.players.length <= 1;
+        setText(
+          sub,
+          timeout
+            ? sub.textContent ?? ""
+            : state.config.timer === "blitz" && !timeout
+              ? sub.textContent ?? ""
+              : solo
+                ? "Solo run complete. Try beating this time."
+                : `${state.players.map((player) => player.name).join(", ")} cleared it together.`,
+        );
+      }
       const ranked = state.scoreboard
         .map((row, index) => ({ row, index }))
         .filter(({ row }) => row.correct + row.misses > 0)
@@ -192,17 +270,34 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
               a.row.correct / (a.row.correct + a.row.misses),
         );
       scoreList.replaceChildren(...ranked.map(({ index }) => scoreRow(state, index)));
+      const solo = state.players.length <= 1;
       scoreboardLabel.classList.toggle("hidden", solo || ranked.length === 0);
       scoreList.classList.toggle("hidden", solo || ranked.length === 0);
-      if (!solo) {
-        if (!carry) {
-          carry = createCarryWheel();
+      // Carry wheel: winning team only in 2v2+, hidden in 1v1 and ties.
+      let wantTeam: string | null = null;
+      if (versus) {
+        const red = state.teamScores.red;
+        const blue = state.teamScores.blue;
+        const winnerCount = red === blue ? 0 : (red > blue ? state.scoreboard.filter((r) => r.team === "red" && r.correct + r.misses > 0).length : state.scoreboard.filter((r) => r.team === "blue" && r.correct + r.misses > 0).length);
+        if (red !== blue && winnerCount >= 2) {
+          wantTeam = red > blue ? "red" : "blue";
+        }
+      } else if (!solo) {
+        wantTeam = "";
+      }
+      if (wantTeam !== null) {
+        if (!carry || carryTeam !== wantTeam) {
+          carry?.destroy();
+          const label = wantTeam === "red" ? "Red Team" : wantTeam === "blue" ? "Blue Team" : undefined;
+          carry = createCarryWheel((wantTeam || null) as "red" | "blue" | null ?? null, label);
           panel.insertBefore(carry.element, againButton);
+          carryTeam = wantTeam;
         }
         carry.update(state);
       } else {
         carry?.destroy();
         carry = null;
+        carryTeam = null;
       }
       againButton.classList.toggle("hidden", !state.isHost);
       mapButton.classList.toggle("hidden", !state.isHost);
