@@ -380,6 +380,7 @@ async function boot(): Promise<void> {
         streak: 0,
         bestStreak: 0,
         hintActive: false,
+        lockoutRemainingMs: 0,
         ticker: [],
         win: null,
         scoreboard: [],
@@ -424,8 +425,20 @@ async function boot(): Promise<void> {
       mapView.flashCorrect(outcome.featureId);
       sfx.correct(meta?.streak ?? 1);
     } else {
+      const st = lastState;
+      const enemyMiss =
+        st !== null &&
+        st.config.mode === "versus" &&
+        outcome.byPlayer !== st.you &&
+        st.yourTeam !== null &&
+        st.teams[outcome.byPlayer] !== undefined &&
+        st.teams[outcome.byPlayer] !== st.yourTeam;
       mapView.flashMiss(outcome.featureId);
-      if ((meta?.brokenStreak ?? 0) >= 2) {
+      if (enemyMiss) {
+        // An opponent fumbled: neutral ack only, never the harsh combo-break
+        // buzz and shake as if we had missed it ourselves.
+        sfx.miss();
+      } else if ((meta?.brokenStreak ?? 0) >= 2) {
         sfx.comboBreak();
         if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
           mapHolder.classList.remove("stage-shake");
@@ -455,6 +468,7 @@ async function boot(): Promise<void> {
     mapView.setTarget(state.target);
     mapView.setHint(state.hintActive);
     mapView.setInteractive(state.phase === "playing");
+    mapHolder.classList.toggle("locked", state.phase === "playing" && state.lockoutRemainingMs > 0);
     const nextIds = new Set(state.players.map((player) => player.id));
     for (const playerId of prevPlayerIds) {
       if (!nextIds.has(playerId)) {
@@ -633,6 +647,19 @@ async function boot(): Promise<void> {
   let modeChoiceGithub: HTMLAnchorElement | null = null;
 
   mapView.onGuess((featureId, point) => {
+    if (client.isLockedOut()) {
+      // Penalty box: the click was swallowed by our own lockout, so no
+      // verdict is coming. Subtle nudge instead of the red miss flash —
+      // the region is not actually wrong.
+      revealRegionName(featureId, point);
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        mapHolder.classList.remove("locked-deny");
+        void mapHolder.offsetWidth;
+        mapHolder.classList.add("locked-deny");
+        setTimeout(() => mapHolder.classList.remove("locked-deny"), 320);
+      }
+      return;
+    }
     mapView.pressFeedback(featureId);
     revealRegionName(featureId, point);
     if (!client.guess(featureId)) {

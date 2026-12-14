@@ -38,7 +38,9 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
   const foundStat = el("span", "stat found-stat");
   const timeStat = el("span", "stat time");
   const accuracyStat = el("span", "stat bad");
-  stats.append(foundStat, timeStat, accuracyStat);
+  const lockBadge = el("span", "stat lock hidden");
+  lockBadge.setAttribute("aria-live", "polite");
+  stats.append(foundStat, timeStat, accuracyStat, lockBadge);
   const menuButton = el("button", "btn-ghost menu-btn");
   menuButton.type = "button";
   menuButton.title = "Vote to return to the menu — it happens once everyone votes";
@@ -180,7 +182,16 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       setText(accuracyStat, accuracyPercent(state.correct, attempts));
       accuracyStat.classList.toggle("bad", attempts === 0 || state.correct < state.misses);
       accuracyStat.classList.toggle("good", attempts > 0 && state.correct >= state.misses);
+      // Versus hints are a shared 12s stalemate breaker, never a miss reward.
+      setText(hintChip, versus ? "Stalemate! The answer is outlined for everyone." : "Tough one? The answer is outlined on the map.");
       hintChip.classList.toggle("hidden", !state.hintActive);
+      // Penalty-box countdown: prominent, drains while the seat is locked.
+      const locked = state.lockoutRemainingMs > 0;
+      lockBadge.classList.toggle("hidden", !locked);
+      if (locked) {
+        setText(lockBadge, `❄️ Locked ${(state.lockoutRemainingMs / 1000).toFixed(1)}s`);
+      }
+      top.classList.toggle("locked", locked);
 
       // Combo streak HUD: hidden below x2, golden glow at x5+, pop on growth.
       if (state.streak >= 2) {

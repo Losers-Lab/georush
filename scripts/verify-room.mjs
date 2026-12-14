@@ -190,6 +190,29 @@ await sleep(800);
   check("blitz hit carries +3s delta", v?.timeDeltaMs === 3000 && typeof v?.deadlineAt === "number");
   check("deadline shifts on verdict", (latest(alice.log)?.deadlineAt ?? v?.deadlineAt) !== undefined && v?.deadlineAt !== d0);
 }
+// Relay stamps targetStartedAt on start; advancing the target restamps it.
+{
+  const started = latest(alice.log)?.targetStartedAt;
+  check("round start stamps targetStartedAt", typeof started === "number", String(started));
+  alice.ws.send(JSON.stringify({ t: "advance", index: 1 }));
+  await sleep(800);
+  const advanced = latest(alice.log)?.targetStartedAt;
+  check("advance restamps targetStartedAt", typeof advanced === "number" && advanced >= started, `${started} -> ${advanced}`);
+}
+// Versus lockout rides the verdict through untouched when sane, and the
+// relay clamps forgeries instead of broadcasting them.
+alice.ws.send(JSON.stringify({ t: "verdict", outcome: { featureId: "f9", byPlayer: "vrBob", correct: false, remaining: 1, lockoutMs: 1500 } }));
+await sleep(800);
+{
+  const v = alice.log.filter((m) => m.t === "verdict").at(-1)?.outcome;
+  check("relay forwards sane lockoutMs", v?.lockoutMs === 1500, JSON.stringify(v?.lockoutMs));
+}
+alice.ws.send(JSON.stringify({ t: "verdict", outcome: { featureId: "f9", byPlayer: "vrBob", correct: false, remaining: 1, lockoutMs: 99999 } }));
+await sleep(800);
+{
+  const v = alice.log.filter((m) => m.t === "verdict").at(-1)?.outcome;
+  check("relay drops forged lockoutMs", v?.lockoutMs === undefined, JSON.stringify(v?.lockoutMs));
+}
 // Team-filtered cursors: bob (blue) cursor must not reach alice (red) during versus play.
 {
   const before = alice.log.filter((m) => m.t === "cursor").length;

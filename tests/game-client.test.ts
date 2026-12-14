@@ -450,3 +450,185 @@ test("blitz deadline updates on verdict deltas and timeout wins", () => {
   assert.equal(last.foundCountAtEnd, 1);
   h.client.dispose();
 });
+
+const versusBase = {
+  ...baseSnapshot,
+  players: [
+    { id: "p1", name: "Red" },
+    { id: "p2", name: "Blue" },
+  ],
+  config: { mode: "versus" as const, timer: "stopwatch" as const, hints: true },
+  teams: { p1: "red" as const, p2: "blue" as const },
+};
+
+const versusPlaying = {
+  ...versusBase,
+  phase: "playing" as const,
+  orderIndex: 0,
+  target: "f1",
+  startedAt: 500,
+};
+
+test("versus misses never trigger the hint, however many pile up", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  for (let i = 0; i < 5; i++) {
+    h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3 } });
+  }
+  const last = h.states.at(-1)!;
+  assert.equal(last.misses, 5);
+  assert.equal(last.hintActive, false);
+  h.client.dispose();
+});
+
+test("versus stalemate timer grants the shared hint after 12s", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  // Fresh target, relay clock only just started: no hint yet.
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  assert.equal(h.states.at(-1)!.hintActive, false);
+  // Same target 21 relay-seconds old: every seat gets the hint together.
+  h.send({
+    t: "snapshot",
+    snapshot: { ...versusPlaying, targetStartedAt: -20_000 },
+  });
+  assert.equal(h.states.at(-1)!.hintActive, true);
+  h.client.dispose();
+});
+
+test("versus stalemate hint stays off when hints are disabled", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({
+    t: "snapshot",
+    snapshot: {
+      ...versusPlaying,
+      hintsEnabled: false,
+      config: { mode: "versus" as const, timer: "stopwatch" as const, hints: false },
+      targetStartedAt: -20_000,
+    },
+  });
+  assert.equal(h.states.at(-1)!.hintActive, false);
+  h.client.dispose();
+});
+
+test("versus lockout blocks only the locked seat until the target advances", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  // A miss verdict naming us starts our penalty box.
+  h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 1500 } });
+  const locked = h.states.at(-1)!;
+  assert.ok(locked.lockoutRemainingMs > 0 && locked.lockoutRemainingMs <= 1500);
+  assert.equal(h.client.guess("f8"), false);
+  assert.equal(h.client.isLockedOut(), true);
+  h.client.dispose();
+
+  // A lockout naming any other seat never touches us.
+  const h2 = harness("Tester");
+  h2.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h2.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h2.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p2", correct: false, remaining: 3, lockoutMs: 5000 } });
+  assert.equal(h2.states.at(-1)!.lockoutRemainingMs, 0);
+  assert.equal(h2.client.guess("f8"), true);
+  h2.client.dispose();
+
+  // Advancing the target clears the box immediately — no waiting it out.
+  const h3 = harness("Tester");
+  h3.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h3.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h3.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 5000 } });
+  assert.equal(h3.client.guess("f8"), false);
+  h3.send({ t: "snapshot", snapshot: { ...versusPlaying, orderIndex: 1, target: "f2" } });
+  assert.equal(h3.states.at(-1)!.lockoutRemainingMs, 0);
+  assert.equal(h3.client.guess("f8"), true);
+  h3.client.dispose();
+});
+
+test("host adjudicate escalates versus lockout per player", async () => {
+  const outbox: { t: string; featureId?: string; outcome?: { featureId: string; byPlayer: string; correct: boolean; lockoutMs?: number } }[] = [];
+  const client = new GameClient(
+    {
+      onState: () => undefined,
+      onVerdict: () => undefined,
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.connect({
+    kind: "local",
+    send: (message: { t: string }) => {
+      outbox.push(message as { t: string });
+    },
+    close: () => undefined,
+  });
+  const threePlayer = {
+    ...versusBase,
+    players: [
+      { id: "p1", name: "RedOne" },
+      { id: "p2", name: "RedTwo" },
+      { id: "p3", name: "Blue" },
+    ],
+    teams: { p1: "red" as const, p2: "red" as const, p3: "blue" as const },
+  };
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...threePlayer, phase: "playing", orderIndex: 0, target: "f1", startedAt: 500 },
+  });
+  // First miss: 1.5s box attached to the verdict.
+  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f9" });
+  const first = outbox.filter((m) => m.t === "verdict");
+  assert.equal(first.length, 1);
+  assert.equal(first[0].outcome?.lockoutMs, 1500);
+  // A click inside the box is swallowed: no verdict, no steal.
+  outbox.length = 0;
+  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f8" });
+  assert.equal(outbox.filter((m) => m.t === "verdict").length, 0);
+  // Teammate and opponent guesses still adjudicate while p1 sits out.
+  client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f7" });
+  client.onMessage({ t: "guess", byPlayer: "p3", featureId: "f6" });
+  const others = outbox.filter((m) => m.t === "verdict");
+  assert.equal(others.length, 2);
+  assert.equal(others[0].outcome?.lockoutMs, 1500);
+  assert.equal(others[1].outcome?.lockoutMs, 1500);
+  // Once the box expires, the next miss escalates to the 3s tier.
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  outbox.length = 0;
+  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f8" });
+  const second = outbox.filter((m) => m.t === "verdict");
+  assert.equal(second.length, 1);
+  assert.equal(second[0].outcome?.lockoutMs, 3000);
+  client.dispose();
+});
+
+test("enemy miss in versus leaves our streak and combo audio intact", () => {
+  const states: GameState[] = [];
+  const metas: { streak: number; brokenStreak: number; fast: boolean }[] = [];
+  const client = new GameClient(
+    {
+      onState: (state) => states.push(state),
+      onVerdict: (_outcome, meta) => metas.push(meta),
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({ t: "snapshot", snapshot: { ...versusPlaying } });
+  client.onMessage({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(states.at(-1)!.streak, 1);
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...versusPlaying, orderIndex: 1, target: "f2", found: ["f1"], foundBy: { f1: "p1" } },
+  });
+  client.onMessage({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p2", correct: false, remaining: 2 } });
+  assert.equal(states.at(-1)!.streak, 1);
+  assert.equal(metas.at(-1)!.streak, 1);
+  assert.equal(metas.at(-1)!.brokenStreak, 0);
+  client.dispose();
+});

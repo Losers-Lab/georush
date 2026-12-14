@@ -30,6 +30,7 @@ type LocalRoom = {
   hintsEnabled: boolean;
   wheelSeed: number | null;
   startedAt: number | null;
+  targetStartedAt: number | null;
   config: RoundConfig;
   deadlineAt: number | null;
   endReason: "cleared" | "timeout" | null;
@@ -37,7 +38,7 @@ type LocalRoom = {
 };
 
 function emptyRoom(): LocalRoom {
-  return { players: [], hostId: null, phase: "lobby", packId: null, order: [], orderIndex: null, found: [], heat: {}, tallies: {}, hintsEnabled: true, wheelSeed: null, startedAt: null, config: { ...DEFAULT_ROUND_CONFIG }, deadlineAt: null, endReason: null, blitzStreak: 0 };
+  return { players: [], hostId: null, phase: "lobby", packId: null, order: [], orderIndex: null, found: [], heat: {}, tallies: {}, hintsEnabled: true, wheelSeed: null, startedAt: null, targetStartedAt: null, config: { ...DEFAULT_ROUND_CONFIG }, deadlineAt: null, endReason: null, blitzStreak: 0 };
 }
 
 /**
@@ -196,6 +197,7 @@ export class LocalConnection implements Connection {
     room.heat = {};
     room.tallies = {};
     room.startedAt = Date.now();
+    room.targetStartedAt = room.startedAt;
     room.endReason = null;
     room.blitzStreak = 0;
     if (room.config.timer === "blitz") {
@@ -249,6 +251,9 @@ export class LocalConnection implements Connection {
       correct: outcome.correct,
       remaining: Math.max(0, room.order.length - room.found.length),
       ...(timeDeltaMs !== undefined ? { deadlineAt: room.deadlineAt, timeDeltaMs } : {}),
+      ...(typeof outcome.lockoutMs === "number" && Number.isFinite(outcome.lockoutMs) && outcome.lockoutMs > 0
+        ? { lockoutMs: Math.min(5_000, Math.round(outcome.lockoutMs)) }
+        : {}),
     };
     this.enqueue({ t: "verdict", outcome: verified });
     if (room.config.timer === "blitz" && room.deadlineAt !== null && room.deadlineAt <= Date.now()) {
@@ -321,6 +326,7 @@ export class LocalConnection implements Connection {
       return;
     }
     room.orderIndex = index;
+    room.targetStartedAt = Date.now();
     this.enqueue({ t: "snapshot", snapshot: this.snapshot() });
   }
 
@@ -377,6 +383,7 @@ export class LocalConnection implements Connection {
     room.heat = {};
     room.tallies = {};
     room.startedAt = null;
+    room.targetStartedAt = null;
     room.wheelSeed = null;
     room.deadlineAt = null;
     room.endReason = null;
@@ -412,6 +419,7 @@ export class LocalConnection implements Connection {
       ...(room.wheelSeed !== null && room.phase === "victory" ? { wheelSeed: room.wheelSeed } : {}),
       target: room.orderIndex !== null ? (room.order[room.orderIndex] ?? null) : null,
       startedAt: room.startedAt,
+      targetStartedAt: room.targetStartedAt,
       serverNow: Date.now(),
       config: { ...room.config },
       teams: {},

@@ -95,6 +95,17 @@ export function computeBlitzDeltaMs(correct: boolean, nextStreak: number): numbe
   return nextStreak >= 2 ? BLITZ_COMBO_HIT_MS : BLITZ_HIT_MS;
 }
 
+/**
+ * Escalating Versus "penalty box": consecutive misses on the current target
+ * by the same player lock them out longer each time (1.5s -> 3s -> 5s cap).
+ * Only the misser is locked — teammates and opponents keep playing.
+ */
+export function versusLockoutMs(missCount: number): number {
+  if (missCount <= 1) return 1_500;
+  if (missCount === 2) return 3_000;
+  return 5_000;
+}
+
 export function computeTeamScores(
   foundIds: readonly string[],
   foundBy: Record<string, string>,

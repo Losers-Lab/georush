@@ -6,6 +6,7 @@ import type {
 import {
   DEFAULT_ROUND_CONFIG,
   computeTeamScores,
+  versusLockoutMs,
 } from "../../../shared/roundConfig.ts";
 import type { MapPack } from "../../../shared/mappack";
 import type { CloseInfo, Connection } from "../net/connection";
@@ -16,6 +17,8 @@ const TICK_MS = 250;
 const NOTICE_MS = 4000;
 const MAX_NAME_LENGTH = 32;
 const TICKER_SIZE = 4;
+/** Versus stalemate: every seat gets the shared hint together past this. */
+const STALEMATE_HINT_MS = 12_000;
 
 export type VerdictMeta = {
   streak: number;
@@ -77,6 +80,8 @@ export type GameState = {
   /** Relay-clock minus local clock at the last snapshot, for deadline math. */
   clockOffsetMs: number | null;
   hintActive: boolean;
+  /** This seat's versus penalty-box lockout, ms remaining; 0 when free. */
+  lockoutRemainingMs: number;
   /** Host's choice at start: does this round grant miss-streak hints. */
   hintsEnabled: boolean;
   /** Victory-only relay seed for the carry wheel; survives a mid-victory refresh. */
@@ -145,6 +150,15 @@ export class GameClient {
   private targetShownAt = Date.now();
   private pendingGuesses = new Set<string>();
   private adjudicatedMisses = new Set<string>();
+  /** Relay-clock ms when the current target was presented; stalemate clock. */
+  private targetStartedAt: number | null = null;
+  /** Host-side: consecutive misses per player on the current target. */
+  private versusMissCounts = new Map<string, number>();
+  /** Host-side: penalty-box expiry per player on the current target. */
+  private versusLockoutUntil = new Map<string, number>();
+  /** This seat's penalty-box expiry; null when free to click. */
+  private lockoutUntil: number | null = null;
+  private lockoutTimer: ReturnType<typeof setInterval> | null = null;
   private notice: GameState["notice"] = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval>;
@@ -218,6 +232,8 @@ export class GameClient {
         }
         if (previous !== null && previous !== message.hostId) {
           this.pendingGuesses.clear();
+          // A new host adjudicates fresh: drop any penalty box we were in.
+          this.clearLockout();
           const name =
             this.snapshot?.players.find((player) => player.id === message.hostId)?.name ??
             "Someone";
@@ -360,10 +376,20 @@ export class GameClient {
     this.send({ t: "pack-vote-resolve" });
   }
 
+  /** True while this seat's versus penalty box is still running. */
+  isLockedOut(): boolean {
+    return this.lockoutUntil !== null && Date.now() < this.lockoutUntil;
+  }
+
   /** False means the click was swallowed locally and needs its own feedback. */
   guess(featureId: string): boolean {
     const snapshot = this.snapshot;
     if (!snapshot || snapshot.phase !== "playing") {
+      return false;
+    }
+    // Penalty box: a locked seat's clicks never leave the client, so a
+    // carpet-bombing spree cannot reach the relay at all.
+    if (this.isLockedOut()) {
       return false;
     }
     // Repeat-clicking a region already ruled out for this target must not
@@ -395,6 +421,10 @@ export class GameClient {
   dispose(): void {
     this.disposed = true;
     clearInterval(this.tickTimer);
+    if (this.lockoutTimer !== null) {
+      clearInterval(this.lockoutTimer);
+      this.lockoutTimer = null;
+    }
     this.clearNotice();
     this.connection?.close();
     this.connection = null;
@@ -409,6 +439,10 @@ export class GameClient {
       this.missedRegions.clear();
       this.pendingGuesses.clear();
       this.adjudicatedMisses.clear();
+      // A new target is a clean slate: per-target lockouts do not carry over.
+      this.versusMissCounts.clear();
+      this.versusLockoutUntil.clear();
+      this.clearLockout();
       this.targetShownAt = Date.now();
     }
     this.lastOrderIndex = snapshot.orderIndex;
@@ -443,6 +477,9 @@ export class GameClient {
       }
       if (this.deadlineAt === null) this.timeoutNudged = false;
     }
+    if (snapshot.targetStartedAt !== undefined) {
+      this.targetStartedAt = snapshot.targetStartedAt;
+    }
     if (snapshot.endReason !== undefined) {
       this.endReason = snapshot.endReason;
     }
@@ -470,6 +507,10 @@ export class GameClient {
     this.missedRegions.clear();
     this.pendingGuesses.clear();
     this.adjudicatedMisses.clear();
+    this.versusMissCounts.clear();
+    this.versusLockoutUntil.clear();
+    this.clearLockout();
+    this.targetStartedAt = null;
     this.streak = 0;
     this.bestStreak = 0;
     this.targetShownAt = Date.now();
@@ -503,6 +544,12 @@ export class GameClient {
     if (!target) {
       return;
     }
+    const versus = this.config.mode === "versus";
+    if (versus && Date.now() < (this.versusLockoutUntil.get(byPlayer) ?? 0)) {
+      // Penalty box: the locked seat's clicks never become verdicts, so a
+      // carpet-bombing spree cannot reach the relay — or steal a capture.
+      return;
+    }
     if (snapshot.found.includes(featureId)) {
       // Fast-finger race: the region was solved between this click and its
       // echo. Acknowledge green without touching anyone's score — the relay
@@ -520,12 +567,21 @@ export class GameClient {
       return;
     }
     const correct = featureId === target;
+    // Versus penalty box: consecutive misses on this target lock ONLY the
+    // misser out, escalating 1.5s -> 3s -> 5s. Teammates keep playing.
+    let lockoutMs: number | undefined;
     if (!correct) {
       const missKey = `${byPlayer}:${featureId}`;
       if (this.adjudicatedMisses.has(missKey)) {
         return;
       }
       this.adjudicatedMisses.add(missKey);
+      if (versus) {
+        const count = (this.versusMissCounts.get(byPlayer) ?? 0) + 1;
+        this.versusMissCounts.set(byPlayer, count);
+        lockoutMs = versusLockoutMs(count);
+        this.versusLockoutUntil.set(byPlayer, Date.now() + lockoutMs);
+      }
     }
     this.roundGuesses += 1;
     this.send({
@@ -535,6 +591,7 @@ export class GameClient {
         byPlayer,
         correct,
         remaining: Math.max(0, snapshot.order.length - snapshot.found.length - (correct ? 1 : 0)),
+        ...(lockoutMs !== undefined ? { lockoutMs } : {}),
       },
     });
   }
@@ -543,6 +600,17 @@ export class GameClient {
     this.pendingGuesses.delete(outcome.featureId);
     if (outcome.deadlineAt !== undefined) {
       this.deadlineAt = outcome.deadlineAt;
+    }
+    // Penalty box lands here: a miss verdict naming us with a lockout starts
+    // our local countdown (the relay already validated the duration).
+    if (
+      !outcome.correct &&
+      outcome.byPlayer === this.you &&
+      typeof outcome.lockoutMs === "number" &&
+      outcome.lockoutMs > 0
+    ) {
+      this.lockoutUntil = Date.now() + outcome.lockoutMs;
+      this.startLockoutTicker();
     }
     const snapshot = this.snapshot;
     const versus = this.config.mode === "versus";
@@ -630,7 +698,17 @@ export class GameClient {
       return;
     }
     const brokenStreak = this.streak;
-    if (!versus || outcome.byPlayer === this.you || (yourTeam !== null && outcomeTeam === yourTeam)) {
+    // An opposing team's fumble is their problem: score it and ticker it,
+    // but leave our streak (and combo audio) untouched.
+    const enemyMiss =
+      versus &&
+      outcome.byPlayer !== this.you &&
+      yourTeam !== null &&
+      outcomeTeam !== null &&
+      outcomeTeam !== yourTeam;
+    if (enemyMiss) {
+      tally.misses += 1;
+    } else {
       this.streak = 0;
       this.misses += 1;
       tally.misses += 1;
@@ -639,11 +717,6 @@ export class GameClient {
       if (target !== null) {
         this.missesByTarget.set(target, (this.missesByTarget.get(target) ?? 0) + 1);
       }
-    } else {
-      const prev = this.streak;
-      this.streak = 0;
-      tally.misses += 1;
-      void prev;
     }
     this.tallies.set(outcome.byPlayer, tally);
 
@@ -651,9 +724,31 @@ export class GameClient {
       { byPlayer: outcome.byPlayer, featureId: outcome.featureId, correct: outcome.correct },
       ...this.ticker,
     ].slice(0, TICKER_SIZE);
-    this.events.onVerdict(outcome, { streak: 0, brokenStreak, fast: false, timeDeltaMs: outcome.timeDeltaMs });
+    this.events.onVerdict(
+      outcome,
+      enemyMiss
+        ? { streak: this.streak, brokenStreak: 0, fast: false, timeDeltaMs: outcome.timeDeltaMs }
+        : { streak: 0, brokenStreak, fast: false, timeDeltaMs: outcome.timeDeltaMs },
+    );
 
     // Misses never advance the round; only correct verdicts do (handled above).
+  }
+
+  /**
+   * Co-op keeps the earned 3-miss hint. Versus never hints from misses
+   * (that would be farmable); instead every seat gets the same outline
+   * together once the target survives 12s — a shared stalemate breaker.
+   */
+  private computeHintActive(target: string | null): boolean {
+    if (!this.hintsEnabled || target === null) {
+      return false;
+    }
+    if (this.config.mode === "versus") {
+      const started = this.targetStartedAt ?? this.targetShownAt;
+      const now = Date.now() + (this.clockOffset ?? 0);
+      return now - started >= STALEMATE_HINT_MS;
+    }
+    return (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES;
   }
 
   private isHost(): boolean {
@@ -702,11 +797,35 @@ export class GameClient {
     }, NOTICE_MS);
   }
 
+  private clearLockout(): void {
+    this.lockoutUntil = null;
+    if (this.lockoutTimer !== null) {
+      clearInterval(this.lockoutTimer);
+      this.lockoutTimer = null;
+    }
+  }
+
   private clearNotice(): void {
     if (this.noticeTimer !== null) {
       clearTimeout(this.noticeTimer);
       this.noticeTimer = null;
     }
+  }
+
+  /** 100ms countdown ticks while locked so the HUD badge drains smoothly. */
+  private startLockoutTicker(): void {
+    if (this.lockoutTimer !== null) {
+      return;
+    }
+    this.lockoutTimer = setInterval(() => {
+      if (this.disposed) {
+        return;
+      }
+      if (this.lockoutUntil === null || Date.now() >= this.lockoutUntil) {
+        this.clearLockout();
+      }
+      this.emit();
+    }, 100);
   }
 
   private send(message: Parameters<Connection["send"]>[0]): void {
@@ -767,10 +886,9 @@ export class GameClient {
       streak: this.streak,
       bestStreak: this.bestStreak,
       clockOffsetMs: this.clockOffset,
-      hintActive:
-        this.hintsEnabled &&
-        target !== null &&
-        (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES,
+      hintActive: this.computeHintActive(target),
+      lockoutRemainingMs:
+        this.lockoutUntil !== null ? Math.max(0, this.lockoutUntil - Date.now()) : 0,
       ticker: this.ticker,
       win: this.win,
       scoreboard: (snapshot?.players ?? []).map((player) => {

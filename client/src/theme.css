@@ -1384,6 +1384,35 @@ a.btn {
   75% { transform: translateX(-3px); }
 }
 
+/* --- Versus penalty box --------------------------------------------------- */
+
+.stat.lock {
+  color: #9fd8ff;
+  border: 1px solid rgb(159 216 255 / 0.45);
+  background: rgb(80 140 220 / 0.18);
+}
+
+/* Muted prompt bar while this seat serves a lockout. */
+.hud-top.locked .prompt-name {
+  opacity: 0.55;
+}
+
+/* The map itself refuses clicks while locked: not-allowed cursor. */
+.map-holder.locked svg.interactive {
+  cursor: not-allowed;
+}
+
+/* Subtle nudge when a locked click is swallowed (not a red miss flash). */
+.map-holder.locked-deny {
+  animation: deny-nudge 300ms ease-in-out;
+}
+
+@keyframes deny-nudge {
+  0%, 100% { transform: translateX(0); }
+  30% { transform: translateX(-2px); }
+  60% { transform: translateX(2px); }
+}
+
 .victory-streak {
   margin: 6px 0 0;
   font-size: 14px;
@@ -1459,6 +1488,7 @@ a.btn {
   .pan-hint,
   .hud-shake,
   .map-holder.stage-shake,
+  .map-holder.locked-deny,
   .map-holder svg.pack-enter {
     animation: none;
   }

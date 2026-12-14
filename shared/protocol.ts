@@ -45,6 +45,11 @@ export type RoomSnapshot = {
   target: string | null;
   startedAt: number | null;
   /**
+   * Relay-clock epoch ms when the current target was presented (start or
+   * advance). Absent on legacy relays; clients fall back to local timing.
+   */
+  targetStartedAt?: number | null;
+  /**
    * Relay clock at snapshot time. startedAt lives on the relay's clock, so
    * clients anchor an offset against this instead of assuming NTP-perfect
    * devices; absent on pre-serverNow relays, which falls back to local time.
@@ -70,6 +75,8 @@ export type GuessOutcome = {
   deadlineAt?: number | null;
   /** Applied blitz clock adjustment in ms (+3000, +5000, -2000) for HUD floaters. */
   timeDeltaMs?: number;
+  /** Versus penalty-box lockout for the misser in ms; absent when not locked. */
+  lockoutMs?: number;
 };
 
 /**

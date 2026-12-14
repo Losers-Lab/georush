@@ -7,6 +7,7 @@ import {
   computeTeamScores,
   ensureTeamsPopulated,
   sanitizeRoundConfig,
+  versusLockoutMs,
 } from "../shared/roundConfig.ts";
 
 test("sanitize clamps blitz presets and defaults stopwatch", () => {
@@ -38,6 +39,14 @@ test("team helpers assign, populate, balance", () => {
   assert.equal(Object.keys(balanced).length, 3);
   const reds = Object.values(balanced).filter((t) => t === "red").length;
   assert.equal(reds, 2);
+});
+
+test("versus lockout escalates 1.5s, 3s, then caps at 5s", () => {
+  assert.equal(versusLockoutMs(1), 1500);
+  assert.equal(versusLockoutMs(2), 3000);
+  assert.equal(versusLockoutMs(3), 5000);
+  assert.equal(versusLockoutMs(4), 5000);
+  assert.equal(versusLockoutMs(99), 5000);
 });
 
 test("blitz deltas and team scores", () => {

@@ -263,7 +263,8 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   const hintsCheck = document.createElement("input");
   hintsCheck.type = "checkbox";
   hintsCheck.checked = true;
-  hintsToggle.append(hintsCheck, el("span", undefined, "Show hints after 3 misses"));
+  const hintsLabel = el("span", undefined, "Show hints after 3 misses");
+  hintsToggle.append(hintsCheck, hintsLabel);
   hintsCheck.addEventListener("change", () => {
     deps.client.setConfig({ hints: hintsCheck.checked });
   });
@@ -571,6 +572,9 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     if (document.activeElement !== hintsCheck) {
       hintsCheck.checked = state.config.hints;
     }
+    // Versus hints are a shared 12s stalemate breaker, never a miss reward —
+    // say so on the toggle so nobody hunts for a farming trick.
+    setText(hintsLabel, versus ? "Show shared hint after 12s stalemate" : "Show hints after 3 misses");
     balanceBtn.classList.toggle("hidden", !isHost || !versus);
   }
 

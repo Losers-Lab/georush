@@ -110,6 +110,11 @@ type PersistedRoom = {
   chosenPackId: string | null;
   /** Host's choice at start: does this round grant miss-streak hints. */
   hintsEnabled: boolean;
+  /**
+   * Relay-clock epoch ms when the current target was presented (start or
+   * advance). Drives the shared versus stalemate hint; null outside play.
+   */
+  targetStartedAt: number | null;
   /** Authoritative match settings; lobby-persisted across rematches. */
   config: RoundConfig;
   /** Team seats for versus mode; persists across lobby rounds. */
@@ -190,6 +195,7 @@ export class GameRoom extends DurableObject<Env> {
         hintsEnabled: true,
         wheelSeed: null,
         startedAt: null,
+        targetStartedAt: null,
         config: { ...DEFAULT_ROUND_CONFIG },
         teams: {},
         deadlineAt: null,
@@ -603,6 +609,7 @@ export class GameRoom extends DurableObject<Env> {
     }
     clearBallot(room);
     room.startedAt = Date.now();
+    room.targetStartedAt = room.startedAt;
     room.roundHostId = hostId;
     room.endReason = null;
     room.blitzStreak = 0;
@@ -690,12 +697,22 @@ export class GameRoom extends DurableObject<Env> {
       room.deadlineAt = Math.min(Date.now() + capMs, room.deadlineAt + timeDeltaMs);
     }
     // remaining was computed pre-push; restamp after bookkeeping.
+    // A host-computed versus lockout rides along when sane; anything else
+    // is dropped so a forged client cannot invent or stretch a penalty.
+    const lockoutMs =
+      typeof parsed.lockoutMs === "number" &&
+      Number.isFinite(parsed.lockoutMs) &&
+      parsed.lockoutMs > 0 &&
+      parsed.lockoutMs <= 5_000
+        ? Math.round(parsed.lockoutMs)
+        : undefined;
     const stamped: GuessOutcome = {
       featureId: parsed.featureId,
       byPlayer: parsed.byPlayer,
       correct: parsed.correct,
       remaining: Math.max(0, room.order.length - room.found.length),
       ...(timeDeltaMs !== undefined ? { deadlineAt: room.deadlineAt, timeDeltaMs } : {}),
+      ...(lockoutMs !== undefined ? { lockoutMs } : {}),
     };
     await this.persist();
     this.broadcast({ t: "verdict", outcome: stamped });
@@ -735,6 +752,7 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     room.orderIndex = index;
+    room.targetStartedAt = Date.now();
     await this.persist();
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
   }
@@ -980,6 +998,7 @@ export class GameRoom extends DurableObject<Env> {
     room.hintsEnabled = room.config.hints;
     room.wheelSeed = null;
     room.deadlineAt = null;
+    room.targetStartedAt = null;
     room.endReason = null;
     room.blitzStreak = 0;
     room.foundBy = {};
@@ -1114,6 +1133,7 @@ export class GameRoom extends DurableObject<Env> {
               ),
               teams: (stored as Partial<PersistedRoom>).teams ?? {},
               deadlineAt: (stored as Partial<PersistedRoom>).deadlineAt ?? null,
+              targetStartedAt: (stored as Partial<PersistedRoom>).targetStartedAt ?? null,
               endReason: (stored as Partial<PersistedRoom>).endReason ?? null,
               blitzStreak: (stored as Partial<PersistedRoom>).blitzStreak ?? 0,
             };
@@ -1169,6 +1189,7 @@ export class GameRoom extends DurableObject<Env> {
       target:
         room.orderIndex !== null ? (room.order[room.orderIndex] ?? null) : null,
       startedAt: room.startedAt,
+      targetStartedAt: room.targetStartedAt,
       serverNow: Date.now(),
       config: { ...room.config },
       teams: { ...room.teams },

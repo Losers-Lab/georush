@@ -133,7 +133,7 @@ try {
 
   // --- Alternate claims Red/Blue ---
   const claimed = new Set();
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 2; i++) {
     const target = (await pageA.textContent(".prompt-name"))?.trim();
     const feat = byName[target];
     if (!feat) { check("claim target resolves", false, String(target)); break; }
@@ -143,7 +143,7 @@ try {
   }
   const fillsA = await foundFills(pageA);
   const fillsB = await foundFills(pageB);
-  check("red+blue fills agree on both screens", fillsA.red + fillsA.blue === 4 && fillsB.red === fillsA.red && fillsB.blue === fillsA.blue, JSON.stringify(fillsA));
+  check("red+blue fills agree on both screens", fillsA.red + fillsA.blue === 2 && fillsB.red === fillsA.red && fillsB.blue === fillsA.blue, JSON.stringify(fillsA));
   check("no coop heat fills in versus", fillsA.coop === 0);
   const tug = await versusScores(pageA);
   const tugB = await versusScores(pageB);
@@ -192,6 +192,67 @@ try {
   const cB = await pageB.textContent(".stat.time");
   const secs = (s) => { const [m, x] = (s?.trim() ?? "0:0").split(":").map(Number); return m * 60 + x; };
   check("blitz clocks agree on both clients", Math.abs(secs(cA) - secs(cB)) <= 1, `${cA} / ${cB}`);
+
+  // --- Versus penalty box: escalating lockout, no miss-hints ---
+  async function lockBadge(page) {
+    return page.evaluate(() => {
+      const badge = document.querySelector(".stat.lock:not(.hidden)");
+      return badge ? badge.textContent?.trim() ?? "" : null;
+    });
+  }
+  function lockSecs(text) {
+    const n = parseFloat((text ?? "").match(/[\d.]+s/)?.[0] ?? "");
+    return Number.isFinite(n) ? n : -1;
+  }
+  async function hintShown(page) {
+    return page.evaluate(() => !document.querySelector(".hud-hint")?.classList.contains("hidden"));
+  }
+  // First box: 1.5s. Badge on the misser only, hint stays hidden everywhere.
+  const targetNow2 = (await pageA.textContent(".prompt-name"))?.trim();
+  const wrong2 = pack.features.find((f) => f.name !== targetNow2 && !claimed.has(f.name) && f.name !== wrong?.name);
+  check("lockout miss target is still unclaimed", !!wrong2, wrong2?.name ?? "none left");
+  await clickCentroid(pageB, wrong2);
+  await pageB.waitForFunction(() => !!document.querySelector(".stat.lock:not(.hidden)"), { timeout: 6000 });
+  const badgeB1 = await lockBadge(pageB);
+  check("first miss locks the misser ~1.5s", badgeB1 !== null && lockSecs(badgeB1) <= 1.6, String(badgeB1));
+  check("no lock badge on the other seat", (await lockBadge(pageA)) === null, String(await lockBadge(pageA)));
+  check("no miss-hint after first lockout", !(await hintShown(pageA)) && !(await hintShown(pageB)));
+  // A capture attempt inside the box is swallowed: no find, no verdict.
+  const fillsBefore = await foundFills(pageA);
+  await clickCentroid(pageB, byName[targetNow2]);
+  await pageA.waitForTimeout(900);
+  const fillsSwallowed = await foundFills(pageA);
+  check(
+    "locked capture attempt is swallowed",
+    fillsSwallowed.red + fillsSwallowed.blue === fillsBefore.red + fillsBefore.blue,
+    JSON.stringify(fillsSwallowed),
+  );
+  // Second box escalates to ~3s; still no hint from misses.
+  await pageB.waitForTimeout(2000);
+  const targetNow3 = (await pageA.textContent(".prompt-name"))?.trim();
+  const wrong3 = pack.features.find((f) => f.name !== targetNow3 && !claimed.has(f.name) && f.name !== wrong?.name && f.name !== wrong2?.name);
+  await clickCentroid(pageB, wrong3);
+  await pageB.waitForFunction(() => !!document.querySelector(".stat.lock:not(.hidden)"), { timeout: 6000 });
+  const badgeB2 = await lockBadge(pageB);
+  check("second miss escalates lockout ~3s", badgeB2 !== null && lockSecs(badgeB2) > 2.0, String(badgeB2));
+  check("no miss-hint after escalated lockout", !(await hintShown(pageA)) && !(await hintShown(pageB)));
+  // Once the box expires the same capture lands and the clock still agrees.
+  await pageB.waitForTimeout(3600);
+  await clickCentroid(pageB, byName[targetNow3]);
+  claimed.add(targetNow3);
+  await pageB.waitForFunction(() => !document.querySelector(".stat.lock:not(.hidden)"), { timeout: 6000 }).catch(() => {});
+  async function clockPair() {
+    const a = await pageA.textContent(".stat.time");
+    const b = await pageB.textContent(".stat.time");
+    return [secs(a), secs(b), `${a} / ${b}`];
+  }
+  let [rA, rB, rLabel] = await clockPair();
+  if (Math.abs(rA - rB) > 1) {
+    // A verdict landing mid-read tears the pair; resample once before calling it.
+    await pageA.waitForTimeout(1200);
+    [rA, rB, rLabel] = await clockPair();
+  }
+  check("blitz clocks agree after lockout recovery", Math.abs(rA - rB) <= 1, rLabel);
 
   // --- Mobile 390x844 overlap ---
   await pageA.setViewportSize({ width: 390, height: 844 });
