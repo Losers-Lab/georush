@@ -590,7 +590,14 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     if (rawConfig !== undefined) {
-      room.config = sanitizeRoundConfig({ ...room.config, ...(rawConfig as Partial<RoundConfig>) }, room.config);
+      const partial = rawConfig as Partial<RoundConfig>;
+      room.config = sanitizeRoundConfig({ ...room.config, ...partial }, room.config);
+      // Versus ships hint-free: only an explicit hints choice enables them.
+      if (partial.mode === "versus" && typeof partial.hints !== "boolean") {
+        room.config.hints = false;
+      } else if (partial.mode === "coop" && typeof partial.hints !== "boolean") {
+        room.config.hints = true;
+      }
       room.hintsEnabled = room.config.hints;
     } else {
       room.config.hints = hints !== false;
@@ -1015,6 +1022,15 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     room.config = sanitizeRoundConfig({ ...room.config, ...(raw as Partial<RoundConfig>) }, room.config);
+    // Versus ships hint-free: switching mode is not consent to the stalemate
+    // hint. Only an explicit hints toggle turns it on (and coop restores its
+    // own miss-hint default when switched back).
+    const partial = raw as Partial<RoundConfig>;
+    if (partial.mode === "versus" && typeof partial.hints !== "boolean") {
+      room.config.hints = false;
+    } else if (partial.mode === "coop" && typeof partial.hints !== "boolean") {
+      room.config.hints = true;
+    }
     room.hintsEnabled = room.config.hints;
     if (room.config.mode === "versus") {
       ensureTeamsPopulated(room.teams, room.players.map((p) => p.id));

@@ -154,6 +154,15 @@ check(
 alice.ws.send(JSON.stringify({ t: "set-config", config: { mode: "versus" } }));
 await sleep(600);
 check("host set-config versus accepted", latest(alice.log)?.config?.mode === "versus");
+check(
+  "versus ships hints off (no farmable stalemate by default)",
+  latest(alice.log)?.config?.hints === false,
+);
+alice.ws.send(JSON.stringify({ t: "set-config", config: { hints: true } }));
+await sleep(600);
+check("explicit hints toggle re-enables them", latest(alice.log)?.config?.hints === true);
+alice.ws.send(JSON.stringify({ t: "set-config", config: { hints: false } }));
+await sleep(600);
 bob.ws.send(JSON.stringify({ t: "set-config", config: { mode: "coop" } }));
 await sleep(600);
 check(

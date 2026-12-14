@@ -82,6 +82,11 @@ export type GameState = {
   hintActive: boolean;
   /** This seat's versus penalty-box lockout, ms remaining; 0 when free. */
   lockoutRemainingMs: number;
+  /**
+   * Versus with hints on: whole seconds until the shared stalemate outline
+   * appears; null when it is already active, hints are off, or not versus.
+   */
+  stalemateHintInSeconds: number | null;
   /** Host's choice at start: does this round grant miss-streak hints. */
   hintsEnabled: boolean;
   /** Victory-only relay seed for the carry wheel; survives a mid-victory refresh. */
@@ -734,6 +739,19 @@ export class GameClient {
     // Misses never advance the round; only correct verdicts do (handled above).
   }
 
+  /** Relay clock, so stalemate/deadline math survives device clock skew. */
+  private relayNow(): number {
+    return Date.now() + (this.clockOffset ?? 0);
+  }
+
+  /**
+   * Relay-clock time the current target was presented. Legacy relays omit
+   * targetStartedAt; the local shown-at converts onto the relay clock.
+   */
+  private targetStartRelay(): number {
+    return this.targetStartedAt ?? this.targetShownAt + (this.clockOffset ?? 0);
+  }
+
   /**
    * Co-op keeps the earned 3-miss hint. Versus never hints from misses
    * (that would be farmable); instead every seat gets the same outline
@@ -744,11 +762,21 @@ export class GameClient {
       return false;
     }
     if (this.config.mode === "versus") {
-      const started = this.targetStartedAt ?? this.targetShownAt;
-      const now = Date.now() + (this.clockOffset ?? 0);
-      return now - started >= STALEMATE_HINT_MS;
+      return this.relayNow() - this.targetStartRelay() >= STALEMATE_HINT_MS;
     }
     return (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES;
+  }
+
+  /**
+   * Versus with hints on: seconds until the shared stalemate outline lands,
+   * so the HUD can announce it instead of the outline appearing from nowhere.
+   */
+  private stalemateHintInSeconds(target: string | null): number | null {
+    if (this.config.mode !== "versus" || !this.hintsEnabled || target === null) {
+      return null;
+    }
+    const remain = STALEMATE_HINT_MS - (this.relayNow() - this.targetStartRelay());
+    return remain > 0 ? Math.ceil(remain / 1000) : null;
   }
 
   private isHost(): boolean {
@@ -889,6 +917,7 @@ export class GameClient {
       hintActive: this.computeHintActive(target),
       lockoutRemainingMs:
         this.lockoutUntil !== null ? Math.max(0, this.lockoutUntil - Date.now()) : 0,
+      stalemateHintInSeconds: this.stalemateHintInSeconds(target),
       ticker: this.ticker,
       win: this.win,
       scoreboard: (snapshot?.players ?? []).map((player) => {

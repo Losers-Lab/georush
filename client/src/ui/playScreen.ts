@@ -34,6 +34,8 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
   prompt.append(promptName);
   const comboChip = el("span", "combo-chip hidden");
   prompt.append(comboChip);
+  const hintTimer = el("span", "hint-timer hidden");
+  prompt.append(hintTimer);
   const stats = el("div", "hud-stats");
   const foundStat = el("span", "stat found-stat");
   const timeStat = el("span", "stat time");
@@ -185,6 +187,13 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       // Versus hints are a shared 12s stalemate breaker, never a miss reward.
       setText(hintChip, versus ? "Stalemate! The answer is outlined for everyone." : "Tough one? The answer is outlined on the map.");
       hintChip.classList.toggle("hidden", !state.hintActive);
+      // Countdown so the shared outline never appears out of nowhere; absent
+      // entirely when hints are off (no stalemate scenario at all).
+      const hintIn = state.stalemateHintInSeconds;
+      hintTimer.classList.toggle("hidden", hintIn === null || state.hintActive);
+      if (hintIn !== null && !state.hintActive) {
+        setText(hintTimer, `⏳ Shared hint in ${hintIn}s`);
+      }
       // Penalty-box countdown: prominent, drains while the seat is locked.
       const locked = state.lockoutRemainingMs > 0;
       lockBadge.classList.toggle("hidden", !locked);

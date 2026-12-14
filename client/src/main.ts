@@ -381,6 +381,7 @@ async function boot(): Promise<void> {
         bestStreak: 0,
         hintActive: false,
         lockoutRemainingMs: 0,
+        stalemateHintInSeconds: null,
         ticker: [],
         win: null,
         scoreboard: [],

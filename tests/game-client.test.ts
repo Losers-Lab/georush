@@ -510,6 +510,21 @@ test("versus stalemate hint stays off when hints are disabled", () => {
     },
   });
   assert.equal(h.states.at(-1)!.hintActive, false);
+  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, null);
+  h.client.dispose();
+});
+
+test("versus announces the stalemate countdown only while it is pending", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  // 5s into a 12s stalemate: seven seconds to go, announced.
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -4_000 } });
+  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, 7);
+  assert.equal(h.states.at(-1)!.hintActive, false);
+  // Past the threshold: outline is up, so the countdown disappears.
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -12_000 } });
+  assert.equal(h.states.at(-1)!.hintActive, true);
+  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, null);
   h.client.dispose();
 });
 

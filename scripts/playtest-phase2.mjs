@@ -98,6 +98,10 @@ try {
   );
   const summaryB = await pageB.textContent(".config-summary");
   check("guest sees versus+blitz summary", !!summaryB?.includes("Team Versus") && !!summaryB?.includes("Blitz 60s"), summaryB?.trim());
+  const hintsDefault = await pageA.evaluate(
+    () => document.querySelector(".hint-toggle input")?.checked,
+  );
+  check("versus defaults hints off", hintsDefault === false, String(hintsDefault));
   const teamsA = await lobbyTeams(pageA);
   check("team pills render on both seats", teamsA.length === 2 && teamsA.every((t) => t.red || t.blue));
 
@@ -207,6 +211,12 @@ try {
   async function hintShown(page) {
     return page.evaluate(() => !document.querySelector(".hud-hint")?.classList.contains("hidden"));
   }
+  async function hintTimerShown(page) {
+    return page.evaluate(() => {
+      const t = document.querySelector(".hint-timer");
+      return !!t && !t.classList.contains("hidden");
+    });
+  }
   // First box: 1.5s. Badge on the misser only, hint stays hidden everywhere.
   const targetNow2 = (await pageA.textContent(".prompt-name"))?.trim();
   const wrong2 = pack.features.find((f) => f.name !== targetNow2 && !claimed.has(f.name) && f.name !== wrong?.name);
@@ -217,6 +227,10 @@ try {
   check("first miss locks the misser ~1.5s", badgeB1 !== null && lockSecs(badgeB1) <= 1.6, String(badgeB1));
   check("no lock badge on the other seat", (await lockBadge(pageA)) === null, String(await lockBadge(pageA)));
   check("no miss-hint after first lockout", !(await hintShown(pageA)) && !(await hintShown(pageB)));
+  check(
+    "hints off means no stalemate countdown either",
+    !(await hintTimerShown(pageA)) && !(await hintTimerShown(pageB)),
+  );
   // A capture attempt inside the box is swallowed: no find, no verdict.
   const fillsBefore = await foundFills(pageA);
   await clickCentroid(pageB, byName[targetNow2]);
@@ -299,13 +313,34 @@ try {
   const barAgain = await versusScores(pageA);
   check("play again preserves versus+blitz", barAgain.visible && (clockAgain?.trim() ?? "") <= "01:00", clockAgain?.trim());
 
-  // --- Back to lobby, co-op blitz, idle to timeout ---
+  // --- Back to lobby, then prove the hint countdown when hints ARE on ---
   await pageA.getByRole("button", { name: /Menu/ }).click().catch(() => {});
   await pageB.getByRole("button", { name: /Menu/ }).click().catch(() => {});
   await pageA.getByRole("button", { name: /Vote for the menu/ }).click().catch(() => {});
   await pageB.getByRole("button", { name: /Vote for the menu/ }).click().catch(() => {});
   await pageA.waitForSelector(".lobby-panel", { timeout: 15000 });
   await pageB.waitForSelector(".lobby-panel", { timeout: 15000 });
+  // Labelled for versus, and off unless the host opts in.
+  const hintsLabel = await pageA.textContent(".hint-toggle");
+  check("versus hint label names the stalemate", /stalemate/i.test(hintsLabel ?? ""), hintsLabel?.trim());
+  await pageA.locator(".hint-toggle").first().click();
+  await pageA.waitForTimeout(600);
+  await pageB.getByText(pack.displayName, { exact: true }).first().click();
+  await pageA.getByText(pack.displayName, { exact: true }).first().click();
+  await pageA.waitForSelector(".hud", { timeout: 15000 });
+  await pageB.waitForSelector(".hud", { timeout: 15000 });
+  await pageA.waitForTimeout(1200);
+  check(
+    "hints on: stalemate countdown is announced",
+    (await hintTimerShown(pageA)) && (await hintTimerShown(pageB)),
+    await pageA.textContent(".hint-timer"),
+  );
+  await pageA.getByRole("button", { name: /Menu/ }).click().catch(() => {});
+  await pageB.getByRole("button", { name: /Menu/ }).click().catch(() => {});
+  await pageA.waitForSelector(".lobby-panel", { timeout: 15000 });
+  await pageB.waitForSelector(".lobby-panel", { timeout: 15000 });
+
+  // --- Co-op blitz, idle to timeout ---
   await pageA.getByRole("button", { name: /Co-op/ }).click();
   await pageA.waitForTimeout(500);
   await pageB.getByText(pack.displayName, { exact: true }).first().click();

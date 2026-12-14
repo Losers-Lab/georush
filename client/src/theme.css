@@ -1332,6 +1332,21 @@ a.btn {
   white-space: nowrap;
 }
 
+/* Versus stalemate countdown: the shared outline is coming for everyone. */
+.hint-timer {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgb(88 101 242 / 0.22);
+  border: 1px solid rgb(152 167 248 / 0.55);
+  color: var(--accent-light);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .combo-chip.on-fire {
   background: rgb(255 140 0 / 0.38);
   border-color: #ffd35c;
