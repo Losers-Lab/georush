@@ -14,6 +14,7 @@ import { createLobbyScreen } from "./ui/lobbyScreen";
 import { createPlayScreen, type PlayScreen } from "./ui/playScreen";
 import { createVictoryScreen } from "./ui/victoryScreen";
 import { DEFAULT_ROUND_CONFIG } from "../../shared/roundConfig.ts";
+import { initAverCore } from "../../aver-core/bridge/aver-bridge.mjs";
 
 const CLIENT_ID = import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined;
 const NAME_STORAGE_KEY = "georush:name";
@@ -226,6 +227,7 @@ async function resolveIdentity(): Promise<Identity> {
 
 async function boot(): Promise<void> {
   console.log(`[georush] build ${__BUILD_ID__}`);
+  await initAverCore(new URL("../../aver-core/dist/georush.wasm", import.meta.url));
   const app = document.querySelector<HTMLDivElement>("#app");
   if (!app) {
     throw new Error("#app mount point missing");

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://openchamber.dev/schemas/profiles.v1.json",
+  "sourceOfTruth": {
+    "rules": "AGENTS.md",
+    "contracts": "aver-core/CONTRACTS.md",
+    "toolchain": "aver-core/TOOLCHAIN.md",
+    "manifest": "aver-core/proof-manifest.json"
+  },
+  "routing": {
+    "planner_and_proof_escalation": {
+      "models": ["Gemini Carbon", "Gemini Neon"],
+      "agent": ".opencode/agents/aver-planner.md",
+      "owns": [
+        "aver-core/CONTRACTS.md",
+        "verify ... law blocks",
+        "plans [...] modules and Lean 4.35 / aver-cert escalations",
+        "module boundaries and wire-protocol invariants"
+      ]
+    },
+    "implementer_fast_loop": {
+      "models": ["Gemini Helium", "DeepSeek V4.1 Flash", "GLM-5.3-Flash"],
+      "agent": ".opencode/agents/aver-implementer.md",
+      "mandatoryContextCommand": "node aver-core/scripts/focus-context.mjs <file.av> --focus <fn>",
+      "owns": [
+        "pure Aver function implementations inside aver-core/src/*.av",
+        "colocated concrete verify <fn> example blocks",
+        "WASM-GC host bridge and thin JS/TS shell wiring"
+      ],
+      "forbidden": [
+        "editing or weakening verify ... law blocks",
+        "editing aver-core/CONTRACTS.md without Carbon/Neon escalation",
+        "deploying to production or deploying to georush-dev without user approval"
+      ]
+    }
+  }
+}

@@ -4,9 +4,21 @@ import { admitRoomId } from "./roomIds";
 import { exchangeCode } from "./token";
 import { rejectUpgrade } from "./upgrade";
 import type { Env } from "./env";
+import { initAverCoreSync } from "../../aver-core/bridge/aver-bridge.mjs";
+import georushWasm from "../../aver-core/dist/georush.wasm";
 
 export { GameRoom } from "./room";
 export { RoomBroker } from "./broker";
+
+const averCore = initAverCoreSync(georushWasm);
+
+function averHealthPayload(): { banner: string; scoreBps: number; initMs: number; callMs: number } {
+  const t0 = performance.now();
+  const banner = averCore.pingBanner("georush-dev");
+  const scoreBps = averCore.accuracyBps(3, 1);
+  const callMs = performance.now() - t0;
+  return { banner, scoreBps, initMs: averCore.initMs, callMs };
+}
 
 const ROOM_ROUTE = /^\/api\/room\/([^/]+)$/;
 const LEGAL_ROUTES = new Map([
@@ -26,7 +38,7 @@ export default {
       return exchangeCode(request, env);
     }
     if (url.pathname === "/api/health") {
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, aver: averHealthPayload() });
     }
 
     const legal = LEGAL_ROUTES.get(url.pathname);

@@ -2,7 +2,8 @@ import type { GameClient, GameState } from "../game/gameClient";
 import type { MapPack } from "../../../shared/mappack";
 import type { MapView } from "../map/mapView";
 import { sfx } from "../audio/sfx";
-import { accuracyPercent, el, formatClock, setText, type Screen } from "./dom";
+import { el, setText, type Screen } from "./dom";
+import { getAverCore } from "../../../aver-core/bridge/aver-bridge.mjs";
 
 export type PlayDeps = {
   mapView: MapView;
@@ -148,14 +149,31 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       const pack = deps.packOf();
       const versus = state.config.mode === "versus";
       const blitz = state.config.timer === "blitz";
+      const hintIn = state.stalemateHintInSeconds;
+      const votes = state.lobbyVotes.length;
+      const hudView = getAverCore().buildHudView({
+        isBlitz: blitz,
+        elapsedSec: state.elapsedSeconds,
+        remainingSec: state.remainingSeconds ?? 0,
+        foundCount: state.foundIds.length,
+        totalCount: state.orderLength,
+        correct: state.correct,
+        misses: state.misses,
+        streak: state.streak,
+        lockoutRemainingMs: state.lockoutRemainingMs,
+        stalemateSec: hintIn !== null && !state.hintActive ? hintIn : 0,
+        lobbyVoteCount: votes,
+        playerCount: state.players.length,
+        redScore: state.teamScores.red,
+        blueScore: state.teamScores.blue,
+      });
       hud.classList.toggle("versus", versus);
       versusBar.classList.toggle("hidden", !versus);
       if (versus) {
         const red = state.teamScores.red;
         const blue = state.teamScores.blue;
-        const total = Math.max(1, red + blue);
-        redFill.style.width = red + blue === 0 ? "50%" : `${(red / total) * 100}%`;
-        blueFill.style.width = red + blue === 0 ? "50%" : `${(blue / total) * 100}%`;
+        redFill.style.width = `${hudView.redPct}%`;
+        blueFill.style.width = `${hudView.bluePct}%`;
         setText(redSide, `🔴 Red `);
         const rs = el("strong", undefined, String(red));
         redSide.replaceChildren(document.createTextNode("🔴 Red "), rs);
@@ -166,9 +184,8 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
         blueSide.classList.toggle("mine", state.yourTeam === "blue");
       }
       setText(promptName, state.target !== null ? featureName(pack, state.target) : "…");
-      setText(foundStat, `${state.foundIds.length} / ${state.orderLength}`);
-      const secs = blitz ? (state.remainingSeconds ?? 0) : state.elapsedSeconds;
-      setText(timeStat, formatClock(secs));
+      setText(foundStat, hudView.foundText);
+      setText(timeStat, hudView.clockText);
       const urgent = blitz && state.remainingSeconds !== null && state.remainingSeconds <= 10 && state.remainingSeconds > 0;
       timeStat.classList.toggle("urgent", !!urgent);
       if (blitz && state.remainingSeconds !== null) {
@@ -181,7 +198,7 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
         lastHeartbeatSec = null;
       }
       const attempts = state.correct + state.misses;
-      setText(accuracyStat, accuracyPercent(state.correct, attempts));
+      setText(accuracyStat, hudView.accuracyText);
       accuracyStat.classList.toggle("bad", attempts === 0 || state.correct < state.misses);
       accuracyStat.classList.toggle("good", attempts > 0 && state.correct >= state.misses);
       // Versus hints are a shared 12s stalemate breaker, never a miss reward.
@@ -189,22 +206,21 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       hintChip.classList.toggle("hidden", !state.hintActive);
       // Countdown so the shared outline never appears out of nowhere; absent
       // entirely when hints are off (no stalemate scenario at all).
-      const hintIn = state.stalemateHintInSeconds;
-      hintTimer.classList.toggle("hidden", hintIn === null || state.hintActive);
-      if (hintIn !== null && !state.hintActive) {
-        setText(hintTimer, `⏳ Shared hint in ${hintIn}s`);
+      hintTimer.classList.toggle("hidden", !hudView.stalemateText);
+      if (hudView.stalemateText) {
+        setText(hintTimer, hudView.stalemateText);
       }
       // Penalty-box countdown: prominent, drains while the seat is locked.
-      const locked = state.lockoutRemainingMs > 0;
+      const locked = Boolean(hudView.lockoutText);
       lockBadge.classList.toggle("hidden", !locked);
       if (locked) {
-        setText(lockBadge, `❄️ Locked ${(state.lockoutRemainingMs / 1000).toFixed(1)}s`);
+        setText(lockBadge, hudView.lockoutText);
       }
       top.classList.toggle("locked", locked);
 
       // Combo streak HUD: hidden below x2, golden glow at x5+, pop on growth.
-      if (state.streak >= 2) {
-        setText(comboChip, `🔥 x${state.streak}${state.streak >= 5 ? " ON FIRE" : ""}`);
+      if (hudView.comboText) {
+        setText(comboChip, hudView.comboText);
         comboChip.classList.remove("hidden");
         comboChip.classList.toggle("on-fire", state.streak >= 5);
         if (state.streak > prevStreak) {
@@ -230,10 +246,9 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       }
       lastFoundCount = state.foundIds.length;
 
-      const votes = state.lobbyVotes.length;
       const mine = state.you !== null && state.lobbyVotes.includes(state.you);
       menuButton.textContent =
-        votes > 0 ? `Menu ${mine ? "✓ " : ""}${votes}/${state.players.length}` : "Menu";
+        votes > 0 ? (mine ? hudView.menuLabel.replace("Menu ", "Menu ✓ ") : hudView.menuLabel) : hudView.menuLabel;
       menuButton.classList.toggle("voted", mine);
 
       ticker.replaceChildren(

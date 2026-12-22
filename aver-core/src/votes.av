@@ -1,0 +1,288 @@
+module Votes
+    intent = "Pure room voting, nomination window transitions, disconnect settlement, host handoff, and ghost-seat sweep."
+    effects []
+    exposes [PackVoteEntry, PackVoteOutcome, DepartureOutcome, SweepSeat, SweepPlan, isUnanimous, toggleLobbyVote, applyPackVote, shouldOpenDeadlineOnJoin, settleSeatDeparture, planGhostSweep]
+
+record PackVoteEntry
+    playerId: String
+    packId: String
+
+record PackVoteOutcome
+    votes: List<PackVoteEntry>
+    openDeadline: Bool
+    rollNow: Bool
+    noop: Bool
+
+record DepartureOutcome
+    remainingPlayers: List<String>
+    lobbyVotes: List<String>
+    packVotes: List<PackVoteEntry>
+    hostId: Option<String>
+    lastHostId: Option<String>
+    hostChanged: Bool
+    teardown: Bool
+    clearDeadline: Bool
+    resetToLobby: Bool
+    rollPackNow: Bool
+
+record SweepSeat
+    playerId: String
+    hasStamp: Bool
+    lastSeenAt: Int
+    isLive: Bool
+
+record SweepPlan
+    ghosts: List<String>
+    restampIds: List<String>
+
+fn allVoted(votes: List<String>, playerIds: List<String>) -> Bool
+    ? "Returns true when every id in playerIds appears in votes."
+    match playerIds
+        [] -> true
+        [head, ..tail] -> match List.contains(votes, head)
+            true -> allVoted(votes, tail)
+            false -> false
+
+verify allVoted
+    allVoted(["a", "b"], ["a", "b"]) => true
+    allVoted(["a"], ["a", "b"]) => false
+    allVoted(["a", "ghost"], ["a"]) => true
+
+fn isUnanimous(votes: List<String>, playerIds: List<String>) -> Bool
+    ? "Returns true iff playerIds is non-empty and every active seat is present in votes."
+    match List.len(playerIds) == 0
+        true -> false
+        false -> allVoted(votes, playerIds)
+
+verify isUnanimous
+    isUnanimous([], []) => false
+    isUnanimous(["a"], ["a"]) => true
+    isUnanimous(["a"], ["a", "b"]) => false
+    isUnanimous(["a", "b"], ["a", "b"]) => true
+    isUnanimous(["a", "ghost"], ["a"]) => true
+
+verify isUnanimous law emptyRoomNeverUnanimous
+    given votes: List<String> = [[], ["alice"], ["alice", "bob"]]
+    isUnanimous(votes, []) => false
+
+verify isUnanimous law soloVoterIsUnanimous
+    given player: String = ["alice", "bob"]
+    isUnanimous([player], [player]) => true
+
+fn filterActiveVotesAcc(votes: List<String>, playerIds: List<String>, acc: List<String>) -> List<String>
+    ? "Keeps only players who are both present in playerIds and in votes, preserving seat order."
+    match playerIds
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match List.contains(votes, head)
+            true -> filterActiveVotesAcc(votes, tail, List.prepend(head, acc))
+            false -> filterActiveVotesAcc(votes, tail, acc)
+
+verify filterActiveVotesAcc
+    filterActiveVotesAcc(["b", "ghost", "a"], ["a", "b", "c"], []) => ["a", "b"]
+    filterActiveVotesAcc([], ["a", "b"], []) => []
+
+fn toggleInSeatOrder(votes: List<String>, voterId: String, playerIds: List<String>, acc: List<String>) -> List<String>
+    ? "Rebuilds lobbyVotes in seat order while flipping voterId's vote."
+    alreadyVoted = List.contains(votes, voterId)
+    match playerIds
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match head == voterId
+            true -> match alreadyVoted
+                true -> toggleInSeatOrder(votes, voterId, tail, acc)
+                false -> toggleInSeatOrder(votes, voterId, tail, List.prepend(head, acc))
+            false -> match List.contains(votes, head)
+                true -> toggleInSeatOrder(votes, voterId, tail, List.prepend(head, acc))
+                false -> toggleInSeatOrder(votes, voterId, tail, acc)
+
+verify toggleInSeatOrder
+    toggleInSeatOrder([], "alice", ["alice", "bob"], []) => ["alice"]
+    toggleInSeatOrder(["alice"], "alice", ["alice", "bob"], []) => []
+
+fn toggleLobbyVote(votes: List<String>, voterId: String, playerIds: List<String>) -> List<String>
+    ? "Toggles voterId's return-to-lobby vote, preserves seat order, and purges departed voters."
+    toggleInSeatOrder(votes, voterId, playerIds, [])
+
+verify toggleLobbyVote
+    toggleLobbyVote([], "alice", ["alice", "bob"]) => ["alice"]
+    toggleLobbyVote(["alice"], "alice", ["alice", "bob"]) => []
+    toggleLobbyVote(["ghost", "bob"], "alice", ["alice", "bob"]) => ["alice", "bob"]
+
+verify toggleLobbyVote law doubleToggleCancels
+    given voter: String = ["alice", "bob"]
+    toggleLobbyVote(toggleLobbyVote([], voter, ["alice", "bob"]), voter, ["alice", "bob"]) => []
+
+verify toggleLobbyVote law purgesDepartedVoters
+    given active: String = ["alice", "bob"]
+    List.contains(toggleLobbyVote(["ghost", "alice"], active, ["alice", "bob"]), "ghost") => false
+
+fn lookupPackVote(entries: List<PackVoteEntry>, targetPlayer: String) -> Option<String>
+    ? "Finds a player's current pack nomination."
+    match entries
+        [] -> Option.None
+        [head, ..tail] -> match head.playerId == targetPlayer
+            true -> Option.Some(head.packId)
+            false -> lookupPackVote(tail, targetPlayer)
+
+verify lookupPackVote
+    lookupPackVote([], "alice") => Option.None
+    lookupPackVote([PackVoteEntry(playerId = "alice", packId = "europe")], "alice") => Option.Some("europe")
+    lookupPackVote([PackVoteEntry(playerId = "alice", packId = "europe")], "bob") => Option.None
+
+fn removePackVoteAcc(entries: List<PackVoteEntry>, targetPlayer: String, acc: List<PackVoteEntry>) -> List<PackVoteEntry>
+    ? "Drops any nomination cast by targetPlayer."
+    match entries
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match head.playerId == targetPlayer
+            true -> removePackVoteAcc(tail, targetPlayer, acc)
+            false -> removePackVoteAcc(tail, targetPlayer, List.prepend(head, acc))
+
+verify removePackVoteAcc
+    removePackVoteAcc([PackVoteEntry(playerId = "a", packId = "europe"), PackVoteEntry(playerId = "b", packId = "asia")], "a", []) => [PackVoteEntry(playerId = "b", packId = "asia")]
+    removePackVoteAcc([], "a", []) => []
+
+fn packVoterIdsAcc(entries: List<PackVoteEntry>, acc: List<String>) -> List<String>
+    ? "Extracts voter ids from pack nomination entries."
+    match entries
+        [] -> List.reverse(acc)
+        [head, ..tail] -> packVoterIdsAcc(tail, List.prepend(head.playerId, acc))
+
+verify packVoterIdsAcc
+    packVoterIdsAcc([], []) => []
+    packVoterIdsAcc([PackVoteEntry(playerId = "a", packId = "europe"), PackVoteEntry(playerId = "b", packId = "asia")], []) => ["a", "b"]
+
+fn upsertPackVote(entries: List<PackVoteEntry>, voterId: String, packId: String) -> List<PackVoteEntry>
+    ? "Sets or replaces voterId's pack nomination."
+    List.concat(removePackVoteAcc(entries, voterId, []), [PackVoteEntry(playerId = voterId, packId = packId)])
+
+verify upsertPackVote
+    upsertPackVote([], "a", "europe") => [PackVoteEntry(playerId = "a", packId = "europe")]
+    upsertPackVote([PackVoteEntry(playerId = "a", packId = "europe")], "a", "asia") => [PackVoteEntry(playerId = "a", packId = "asia")]
+
+fn applyPackVote(entries: List<PackVoteEntry>, voterId: String, packId: String, playerIds: List<String>, hasDeadline: Bool) -> PackVoteOutcome
+    ? "Applies one lobby pack nomination: solo stays windowless, crowd opens deadline, full participation rolls immediately."
+    sameExisting = match lookupPackVote(entries, voterId)
+        Option.Some(prev) -> Bool.and(prev == packId, hasDeadline)
+        Option.None -> false
+    match sameExisting
+        true -> PackVoteOutcome(votes = entries, openDeadline = false, rollNow = false, noop = true)
+        false -> applyFreshPackVote(upsertPackVote(entries, voterId, packId), playerIds, hasDeadline)
+
+verify applyPackVote
+    applyPackVote([], "a", "europe", ["a"], false) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe")], openDeadline = false, rollNow = false, noop = false)
+    applyPackVote([PackVoteEntry(playerId = "a", packId = "europe")], "a", "europe", ["a", "b"], true) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe")], openDeadline = false, rollNow = false, noop = true)
+    applyPackVote([], "a", "europe", ["a", "b"], false) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe")], openDeadline = true, rollNow = false, noop = false)
+    applyPackVote([PackVoteEntry(playerId = "a", packId = "europe")], "b", "asia", ["a", "b"], true) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe"), PackVoteEntry(playerId = "b", packId = "asia")], openDeadline = false, rollNow = true, noop = false)
+
+fn applyFreshPackVote(updated: List<PackVoteEntry>, playerIds: List<String>, hasDeadline: Bool) -> PackVoteOutcome
+    ? "Computes window/roll flags after recording a non-noop nomination."
+    match List.len(playerIds) <= 1
+        true -> PackVoteOutcome(votes = updated, openDeadline = false, rollNow = false, noop = false)
+        false -> PackVoteOutcome(votes = updated, openDeadline = Bool.not(hasDeadline), rollNow = isUnanimous(packVoterIdsAcc(updated, []), playerIds), noop = false)
+
+verify applyFreshPackVote
+    applyFreshPackVote([PackVoteEntry(playerId = "a", packId = "europe")], ["a"], false) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe")], openDeadline = false, rollNow = false, noop = false)
+    applyFreshPackVote([PackVoteEntry(playerId = "a", packId = "europe")], ["a", "b"], false) => PackVoteOutcome(votes = [PackVoteEntry(playerId = "a", packId = "europe")], openDeadline = true, rollNow = false, noop = false)
+
+fn shouldOpenDeadlineOnJoin(phase: String, hasChosenPack: Bool, hasDeadline: Bool, voteCount: Int, playerCount: Int) -> Bool
+    ? "True when a joining player turns a windowless solo pre-selection into a timed crowd nomination."
+    Bool.and(Bool.and(Bool.and(phase == "lobby", Bool.not(hasChosenPack)), Bool.and(Bool.not(hasDeadline), voteCount > 0)), playerCount > 1)
+
+verify shouldOpenDeadlineOnJoin
+    shouldOpenDeadlineOnJoin("lobby", false, false, 1, 2) => true
+    shouldOpenDeadlineOnJoin("lobby", false, true, 1, 2) => false
+    shouldOpenDeadlineOnJoin("lobby", true, false, 1, 2) => false
+    shouldOpenDeadlineOnJoin("lobby", false, false, 0, 2) => false
+    shouldOpenDeadlineOnJoin("playing", false, false, 1, 2) => false
+    shouldOpenDeadlineOnJoin("lobby", false, false, 1, 1) => false
+
+fn removeStringAcc(xs: List<String>, target: String, acc: List<String>) -> List<String>
+    ? "Removes all occurrences of target from xs while preserving order."
+    match xs
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match head == target
+            true -> removeStringAcc(tail, target, acc)
+            false -> removeStringAcc(tail, target, List.prepend(head, acc))
+
+verify removeStringAcc
+    removeStringAcc(["a", "b", "c"], "b", []) => ["a", "c"]
+    removeStringAcc(["a"], "a", []) => []
+
+fn settleSeatDeparture(playerIds: List<String>, departedId: String, hostId: Option<String>, lastHostId: Option<String>, phase: String, lobbyVotes: List<String>, packVotes: List<PackVoteEntry>, hasChosenPack: Bool, hasDeadline: Bool) -> DepartureOutcome
+    ? "Settles teardown, vote pruning, host handoff, instant unanimity, and nomination roll when one seat leaves."
+    remaining = removeStringAcc(playerIds, departedId, [])
+    nextLobbyVotes = filterActiveVotesAcc(lobbyVotes, remaining, [])
+    nextPackVotes = removePackVoteAcc(packVotes, departedId, [])
+    match remaining
+        [] -> DepartureOutcome(remainingPlayers = [], lobbyVotes = [], packVotes = [], hostId = Option.None, lastHostId = lastHostId, hostChanged = false, teardown = true, clearDeadline = true, resetToLobby = false, rollPackNow = false)
+        [firstSeat, .._] -> settleOccupiedDeparture(remaining, firstSeat, departedId, hostId, lastHostId, phase, nextLobbyVotes, nextPackVotes, hasChosenPack, hasDeadline)
+
+verify settleSeatDeparture
+    settleSeatDeparture(["a"], "a", Option.Some("a"), Option.None, "lobby", [], [], false, false).teardown => true
+    settleSeatDeparture(["a", "b"], "a", Option.Some("a"), Option.None, "lobby", [], [], false, false).hostId => Option.Some("b")
+    settleSeatDeparture(["a", "b"], "a", Option.Some("a"), Option.None, "lobby", [], [], false, false).lastHostId => Option.Some("a")
+    settleSeatDeparture(["a", "b"], "b", Option.Some("a"), Option.None, "playing", ["a"], [], false, false).resetToLobby => true
+    settleSeatDeparture(["a", "b"], "b", Option.Some("a"), Option.None, "lobby", [], [PackVoteEntry(playerId = "a", packId = "europe")], false, true).clearDeadline => true
+    settleSeatDeparture(["a", "b", "c"], "c", Option.Some("a"), Option.None, "lobby", [], [PackVoteEntry(playerId = "a", packId = "europe"), PackVoteEntry(playerId = "b", packId = "asia")], false, true).rollPackNow => true
+
+fn settleOccupiedDeparture(remaining: List<String>, firstSeat: String, departedId: String, hostId: Option<String>, lastHostId: Option<String>, phase: String, nextLobbyVotes: List<String>, nextPackVotes: List<PackVoteEntry>, hasChosenPack: Bool, hasDeadline: Bool) -> DepartureOutcome
+    ? "Helper settling a departure when at least one player remains in the room."
+    noPackVotes = List.len(nextPackVotes) == 0
+    soloNoChoice = Bool.and(List.len(remaining) <= 1, Bool.not(hasChosenPack))
+    clearDeadline = Bool.or(noPackVotes, soloNoChoice)
+    wasHost = hostId == Option.Some(departedId)
+    nextHostId = match wasHost
+        true -> Option.Some(firstSeat)
+        false -> hostId
+    nextLastHostId = match wasHost
+        true -> Option.Some(departedId)
+        false -> lastHostId
+    lobbyReset = Bool.and(phase != "lobby", isUnanimous(nextLobbyVotes, remaining))
+    rollPack = Bool.and(Bool.and(phase == "lobby", Bool.not(hasChosenPack)), Bool.and(Bool.and(hasDeadline, Bool.not(clearDeadline)), isUnanimous(packVoterIdsAcc(nextPackVotes, []), remaining)))
+    DepartureOutcome(remainingPlayers = remaining, lobbyVotes = nextLobbyVotes, packVotes = nextPackVotes, hostId = nextHostId, lastHostId = nextLastHostId, hostChanged = wasHost, teardown = false, clearDeadline = clearDeadline, resetToLobby = lobbyReset, rollPackNow = rollPack)
+
+verify settleOccupiedDeparture
+    settleOccupiedDeparture(["b"], "b", "a", Option.Some("a"), Option.None, "lobby", [], [], false, true).hostChanged => true
+    settleOccupiedDeparture(["b"], "b", "a", Option.Some("a"), Option.None, "lobby", [], [], false, true).clearDeadline => true
+
+fn sweepLoop(seats: List<SweepSeat>, nowMs: Int, graceMs: Int, stampIntervalMs: Int, ghostsAcc: List<String>, stampsAcc: List<String>) -> SweepPlan
+    ? "Evaluates eviction strictly before restamping so silent seats never postpone their own eviction."
+    match seats
+        [] -> SweepPlan(ghosts = List.reverse(ghostsAcc), restampIds = List.reverse(stampsAcc))
+        [seat, ..tail] -> sweepOne(seat, tail, nowMs, graceMs, stampIntervalMs, ghostsAcc, stampsAcc)
+
+verify sweepLoop
+    sweepLoop([], 1000, 100, 50, [], []) => SweepPlan(ghosts = [], restampIds = [])
+
+fn sweepOne(seat: SweepSeat, tail: List<SweepSeat>, nowMs: Int, graceMs: Int, stampIntervalMs: Int, ghostsAcc: List<String>, stampsAcc: List<String>) -> SweepPlan
+    ? "Processes one seat for ghost eviction or throttled liveness restamp."
+    effectiveLastSeen = match seat.hasStamp
+        true -> seat.lastSeenAt
+        false -> nowMs
+    isGhost = Bool.and(Bool.not(seat.isLive), Bool.and(seat.hasStamp, (nowMs - effectiveLastSeen) > graceMs))
+    needsStamp = Bool.and(Bool.or(seat.isLive, Bool.not(seat.hasStamp)), Bool.or(Bool.not(seat.hasStamp), (nowMs - seat.lastSeenAt) > stampIntervalMs))
+    match isGhost
+        true -> sweepLoop(tail, nowMs, graceMs, stampIntervalMs, List.prepend(seat.playerId, ghostsAcc), stampsAcc)
+        false -> match needsStamp
+            true -> sweepLoop(tail, nowMs, graceMs, stampIntervalMs, ghostsAcc, List.prepend(seat.playerId, stampsAcc))
+            false -> sweepLoop(tail, nowMs, graceMs, stampIntervalMs, ghostsAcc, stampsAcc)
+
+verify sweepOne
+    sweepOne(SweepSeat(playerId = "gone", hasStamp = true, lastSeenAt = 0, isLive = false), [], 2000, 1000, 500, [], []) => SweepPlan(ghosts = ["gone"], restampIds = [])
+    sweepOne(SweepSeat(playerId = "legacy", hasStamp = false, lastSeenAt = 0, isLive = false), [], 2000, 1000, 500, [], []) => SweepPlan(ghosts = [], restampIds = ["legacy"])
+
+fn planGhostSweep(seats: List<SweepSeat>, nowMs: Int, graceMs: Int, stampIntervalMs: Int) -> SweepPlan
+    ? "Computes ghost evictions and throttled liveness restamps for a GameRoom alarm beat."
+    sweepLoop(seats, nowMs, graceMs, stampIntervalMs, [], [])
+
+verify planGhostSweep
+    planGhostSweep([SweepSeat(playerId = "ghost", hasStamp = true, lastSeenAt = 0, isLive = false)], 1200001, 1200000, 600000) => SweepPlan(ghosts = ["ghost"], restampIds = [])
+    planGhostSweep([SweepSeat(playerId = "flaky", hasStamp = true, lastSeenAt = 1000, isLive = false)], 1200000, 1200000, 600000) => SweepPlan(ghosts = [], restampIds = [])
+    planGhostSweep([SweepSeat(playerId = "legacy", hasStamp = false, lastSeenAt = 0, isLive = false)], 1000000, 1200000, 600000) => SweepPlan(ghosts = [], restampIds = ["legacy"])
+    planGhostSweep([SweepSeat(playerId = "stale", hasStamp = true, lastSeenAt = 399999, isLive = true), SweepSeat(playerId = "fresh", hasStamp = true, lastSeenAt = 400001, isLive = true)], 1000000, 1200000, 600000) => SweepPlan(ghosts = [], restampIds = ["stale"])
+
+verify planGhostSweep law neverEvictsLiveOrUnstamped
+    given nowMs: Int = [0, 1000000, 5000000]
+    given graceMs: Int = [1200000]
+    given stampMs: Int = [600000]
+    plan = planGhostSweep([SweepSeat(playerId = "live1", hasStamp = true, lastSeenAt = 0, isLive = true), SweepSeat(playerId = "legacy1", hasStamp = false, lastSeenAt = 0, isLive = false)], nowMs, graceMs, stampMs)
+    plan.ghosts => []

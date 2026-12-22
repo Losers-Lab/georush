@@ -1,5 +1,6 @@
 import type { GameState } from "../game/gameClient";
 import { mulberry32 } from "../game/shuffle";
+import { getAverCore } from "../../../aver-core/bridge/aver-bridge.mjs";
 
 // Victory carry wheel: each player's slice is their share of the team's
 // finds, and one weighted spin crowns whoever lands under the pointer.
@@ -71,6 +72,7 @@ export function createCarryWheel(teamFilter?: import("../../../shared/roundConfi
   holder.append(svg, result);
 
   let slices: Slice[] = [];
+  let sliceScores: number[] = [];
   let signature = "";
   let rotation = 0;
   let spinning = false;
@@ -88,21 +90,14 @@ export function createCarryWheel(teamFilter?: import("../../../shared/roundConfi
 
   function buildSlices(rows: GameState["scoreboard"]): void {
     slices = [];
+    sliceScores = rows.map((row) => Math.max(row.correct, 0));
     wheel.replaceChildren();
-    const weights = rows.map((row) => Math.max(row.correct, 0));
-    const total = weights.reduce((sum, weight) => sum + weight, 0);
-    // A do-nothing player still gets a real sliver (and nonzero odds): a
-    // zero-width wedge renders as a degenerate full-circle arc — the broken
-    // pie — so clamp first, then renormalize back to a full turn.
-    const MIN_SLICE = 0.09;
-    const clamped = rows.map((row, index) =>
-      Math.max(total === 0 ? 1 / rows.length : weights[index] / total, MIN_SLICE),
-    );
-    const clampedSum = clamped.reduce((sum, share) => sum + share, 0);
+    // Aver WASM-GC computes fixed-point shares (min 900 bps, summing to 10000).
+    const sharesBps = getAverCore().computeCarrySharesBps(sliceScores);
     let angle = START;
     rows.forEach((row, index) => {
       const end =
-        index === rows.length - 1 ? START + TAU : angle + (clamped[index] / clampedSum) * TAU;
+        index === rows.length - 1 ? START + TAU : angle + ((sharesBps[index] ?? 0) / 10000) * TAU;
       const slice: Slice = {
         name: row.name,
         initial: (row.name.trim()[0] ?? "?").toUpperCase(),
@@ -179,7 +174,10 @@ export function createCarryWheel(teamFilter?: import("../../../shared/roundConfi
     spinning = true;
     result.classList.remove("visible");
 
-    const winner = pickByAngle(winSeed === null ? Math.random : mulberry32(winSeed));
+    const winner =
+      winSeed !== null
+        ? (slices[getAverCore().pickCarryWinnerIndex(sliceScores, winSeed)] ?? slices[slices.length - 1])
+        : pickByAngle(mulberry32(Date.now()));
     const mid = (winner.start + winner.end) / 2;
     const current = ((rotation % TAU) + TAU) % TAU;
     let delta = (START - mid - current) % TAU;

@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "name": "votes-and-disconnects",
+  "description": "Solo windowless nomination, 2nd seat countdown open, full-participation weighted roll, vote-lobby toggle, last-holdout disconnect unanimity, and ghost-seat sweep eviction-before-restamp.",
+  "cases": [
+    {
+      "name": "solo pack nomination stays windowless",
+      "fn": "applyPackVote",
+      "args": [{}, "alice", "europe", ["alice"], false],
+      "expect": {
+        "openDeadline": false,
+        "rollNow": false,
+        "noop": false,
+        "votes": { "alice": "europe" }
+      }
+    },
+    {
+      "name": "second seat arriving opens deadline on solo pick",
+      "fn": "shouldOpenDeadlineOnJoin",
+      "args": ["lobby", false, false, 1, 2],
+      "expect": true
+    },
+    {
+      "name": "crowd nomination opens deadline without rolling",
+      "fn": "applyPackVote",
+      "args": [{}, "alice", "europe", ["alice", "bob"], false],
+      "expect": {
+        "openDeadline": true,
+        "rollNow": false,
+        "noop": false,
+        "votes": { "alice": "europe" }
+      }
+    },
+    {
+      "name": "full participation rolls immediately",
+      "fn": "applyPackVote",
+      "args": [{ "alice": "europe" }, "bob", "asia", ["alice", "bob"], true],
+      "expect": {
+        "openDeadline": false,
+        "rollNow": true,
+        "noop": false,
+        "votes": { "alice": "europe", "bob": "asia" }
+      }
+    },
+    {
+      "name": "repeated identical vote under deadline is a noop",
+      "fn": "applyPackVote",
+      "args": [{ "alice": "europe" }, "alice", "europe", ["alice", "bob"], true],
+      "expect": {
+        "openDeadline": false,
+        "rollNow": false,
+        "noop": true,
+        "votes": { "alice": "europe" }
+      }
+    },
+    {
+      "name": "weighted ticket roll favors 3x nomination",
+      "fn": "pickTicketBps",
+      "args": [["europe", "europe", "europe", "asia"], 7400],
+      "expect": "europe"
+    },
+    {
+      "name": "weighted ticket roll reaches minority at 7500 bps",
+      "fn": "pickTicketBps",
+      "args": [["europe", "europe", "europe", "asia"], 7500],
+      "expect": "asia"
+    },
+    {
+      "name": "toggleLobbyVote adds voter and purges ghosts",
+      "fn": "toggleLobbyVote",
+      "args": [["ghost"], "alice", ["alice", "bob"]],
+      "expect": ["alice"]
+    },
+    {
+      "name": "toggleLobbyVote second click rescinds",
+      "fn": "toggleLobbyVote",
+      "args": [["alice"], "alice", ["alice", "bob"]],
+      "expect": []
+    },
+    {
+      "name": "last holdout disconnecting triggers instant lobby reset",
+      "fn": "settleSeatDeparture",
+      "args": [{
+        "playerIds": ["alice", "bob"],
+        "departedId": "bob",
+        "hostId": "alice",
+        "lastHostId": null,
+        "phase": "playing",
+        "lobbyVotes": ["alice"],
+        "packVotes": {},
+        "hasChosenPack": false,
+        "hasDeadline": false
+      }],
+      "expect": {
+        "hostChanged": false,
+        "teardown": false,
+        "clearDeadline": true,
+        "resetToLobby": true,
+        "rollPackNow": false,
+        "remainingPlayers": ["alice"],
+        "lobbyVotes": ["alice"],
+        "packVotes": {},
+        "hostId": "alice",
+        "lastHostId": null
+      }
+    },
+    {
+      "name": "host departing hands crown and records lastHostId",
+      "fn": "settleSeatDeparture",
+      "args": [{
+        "playerIds": ["alice", "bob"],
+        "departedId": "alice",
+        "hostId": "alice",
+        "lastHostId": null,
+        "phase": "lobby",
+        "lobbyVotes": [],
+        "packVotes": {},
+        "hasChosenPack": false,
+        "hasDeadline": false
+      }],
+      "expect": {
+        "hostChanged": true,
+        "teardown": false,
+        "clearDeadline": true,
+        "resetToLobby": false,
+        "rollPackNow": false,
+        "remainingPlayers": ["bob"],
+        "lobbyVotes": [],
+        "packVotes": {},
+        "hostId": "bob",
+        "lastHostId": "alice"
+      }
+    },
+    {
+      "name": "ghost sweep evicts dead seat and stamps legacy seat",
+      "fn": "planGhostSweep",
+      "args": [
+        [
+          { "id": "gone", "lastSeenAt": 0 },
+          { "id": "legacy" },
+          { "id": "live", "lastSeenAt": 900000 }
+        ],
+        ["live"],
+        2000000,
+        1200000,
+        600000
+      ],
+      "expect": {
+        "ghosts": ["gone"],
+        "restampIds": ["legacy", "live"]
+      }
+    }
+  ]
+}

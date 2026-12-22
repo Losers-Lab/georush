@@ -15,7 +15,21 @@ services:
     command: tunnel --no-autoupdate --url http://app:8787
     depends_on:
       - app
+  aver:
+    build:
+      context: ./aver-core
+      dockerfile: Dockerfile
+    working_dir: /app
+    volumes:
+      - .:/app
+      - aver_cert_cache:/var/cache/aver-cert
+    environment:
+      - AVER_CERT_PRELUDE_CACHE=/var/cache/aver-cert/prelude
+      - AVER_CERT_DATA_CACHE=/var/cache/aver-cert/data
+    profiles:
+      - tools
 
 volumes:
   client_node_modules:
   worker_node_modules:
+  aver_cert_cache:

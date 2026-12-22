@@ -1,0 +1,400 @@
+module Georush
+    intent = "Entry module exposing GeoRush's pure certified domain rules and flat JS/WASM-GC boundary wrappers."
+    effects []
+    depends [Rng, Votes, Rules, View]
+    exposes [pingBanner, nextSeed, rollBps, heatTier, accuracyBps, accuracyPercentInt, versusLockoutMs, sanitizeLockoutMsVal, computeHintActive, stalemateHintSecondsVal, computeBlitzDeltaMs, applyBlitzFrame, canDispatchGuess, assignNextTeam, shouldOpenDeadlineOnJoin, formatClock, formatAccuracy, shuffleCsv, pickTicketCsv, isUnanimousCsv, toggleLobbyVoteCsv, applyPackVoteFrame, settleDepartureFrame, planGhostSweepFrame, adjudicateGuessFrame, sanitizeRoundConfigFrame, carrySharesCsv, pickCarryWinnerCsv, buildHudFrame, diffPatchesFrame]
+
+fn pingBanner(roomCode: String) -> String
+    ? "Formats a deterministic WASM-GC health banner for workerd round-trip checks."
+    "aver-wasm-gc:{roomCode}"
+
+verify pingBanner
+    pingBanner("georush-dev") => "aver-wasm-gc:georush-dev"
+    pingBanner("local") => "aver-wasm-gc:local"
+
+fn nextSeed(seed: Int) -> Int
+    ? "Exports Rng.nextSeed for WASM-GC certification and JS callers."
+    Rng.nextSeed(seed)
+
+verify nextSeed
+    nextSeed(0) == nextSeed(0) => true
+    Bool.and(nextSeed(42) >= 0, nextSeed(42) < 4294967296) => true
+
+fn rollBps(seed: Int) -> Int
+    ? "Exports Rng.rollBps (0..9999) for WASM-GC certification and JS callers."
+    Rng.rollBps(seed)
+
+verify rollBps
+    Bool.and(rollBps(0) >= 0, rollBps(0) < 10000) => true
+    rollBps(42) == Rng.rollBps(42) => true
+
+fn heatTier(missesOnRegion: Int) -> Int
+    ? "Exports Rules.heatTier (0..3)."
+    Rules.heatTier(missesOnRegion)
+
+verify heatTier
+    heatTier(0) => 0
+    heatTier(1) => 1
+    heatTier(2) => 2
+    heatTier(4) => 3
+
+fn accuracyBps(correct: Int, misses: Int) -> Int
+    ? "Exports Rules.accuracyBps (0..10000)."
+    Rules.accuracyBps(correct, misses)
+
+verify accuracyBps
+    accuracyBps(0, 0) => 10000
+    accuracyBps(3, 1) => 7500
+
+fn accuracyPercentInt(correct: Int, misses: Int) -> Int
+    ? "Exports Rules.accuracyPercentInt (0..100)."
+    Rules.accuracyPercentInt(correct, misses)
+
+verify accuracyPercentInt
+    accuracyPercentInt(0, 0) => 100
+    accuracyPercentInt(2, 1) => 67
+
+fn versusLockoutMs(missCount: Int) -> Int
+    ? "Exports Rules.versusLockoutMs (1500, 3000, or 5000 ms)."
+    Rules.versusLockoutMs(missCount)
+
+verify versusLockoutMs
+    versusLockoutMs(1) => 1500
+    versusLockoutMs(2) => 3000
+    versusLockoutMs(3) => 5000
+
+fn sanitizeLockoutMsVal(rawMs: Int) -> Int
+    ? "Exports Rules.sanitizeLockoutMs as a flat Int (0 when rejected/dropped)."
+    Option.withDefault(Rules.sanitizeLockoutMs(rawMs), 0)
+
+verify sanitizeLockoutMsVal
+    sanitizeLockoutMsVal(1500) => 1500
+    sanitizeLockoutMsVal(99999) => 0
+    sanitizeLockoutMsVal(0 - 5) => 0
+
+fn computeHintActive(mode: String, hintsEnabled: Bool, hasTarget: Bool, targetMisses: Int, targetElapsedMs: Int) -> Bool
+    ? "Exports Rules.computeHintActive."
+    Rules.computeHintActive(mode, hintsEnabled, hasTarget, targetMisses, targetElapsedMs)
+
+verify computeHintActive
+    computeHintActive("coop", true, true, 3, 0) => true
+    computeHintActive("versus", true, true, 50, 11999) => false
+    computeHintActive("versus", true, true, 0, 12000) => true
+
+fn stalemateHintSecondsVal(mode: String, hintsEnabled: Bool, hasTarget: Bool, targetElapsedMs: Int) -> Int
+    ? "Exports Rules.stalemateHintSeconds as a flat Int (-1 when inactive)."
+    Option.withDefault(Rules.stalemateHintSeconds(mode, hintsEnabled, hasTarget, targetElapsedMs), 0 - 1)
+
+verify stalemateHintSecondsVal
+    stalemateHintSecondsVal("versus", true, true, 5000) => 7
+    stalemateHintSecondsVal("versus", true, true, 12000) => 0 - 1
+    stalemateHintSecondsVal("coop", true, true, 0) => 0 - 1
+
+fn computeBlitzDeltaMs(correct: Bool, nextStreak: Int) -> Int
+    ? "Exports Rules.computeBlitzDeltaMs."
+    Rules.computeBlitzDeltaMs(correct, nextStreak)
+
+verify computeBlitzDeltaMs
+    computeBlitzDeltaMs(true, 1) => 3000
+    computeBlitzDeltaMs(true, 2) => 5000
+    computeBlitzDeltaMs(false, 0) => 0 - 2000
+
+fn applyBlitzFrame(nowMs: Int, currentDeadlineMs: Int, timeLimitSec: Int, correct: Bool, currentStreak: Int) -> String
+    ? "Returns tab-separated nextStreak, timeDeltaMs, nextDeadlineMs."
+    res = Rules.applyBlitzDeadline(nowMs, currentDeadlineMs, timeLimitSec, correct, currentStreak)
+    "{res.nextStreak}\t{res.timeDeltaMs}\t{res.nextDeadlineMs}"
+
+verify applyBlitzFrame
+    applyBlitzFrame(1000, 61000, 60, true, 0) => "1\t3000\t64000"
+    applyBlitzFrame(1000, 64000, 60, true, 1) => "2\t5000\t69000"
+    applyBlitzFrame(1000, 69000, 60, false, 2) => "0\t-2000\t67000"
+
+fn canDispatchGuess(phase: String, isLockedOut: Bool, alreadyFound: Bool, alreadyMissed: Bool, alreadyPending: Bool) -> Bool
+    ? "Exports Rules.canDispatchGuess."
+    Rules.canDispatchGuess(phase, isLockedOut, alreadyFound, alreadyMissed, alreadyPending)
+
+verify canDispatchGuess
+    canDispatchGuess("playing", false, false, false, false) => true
+    canDispatchGuess("playing", true, false, false, false) => false
+
+fn assignNextTeam(redCount: Int, blueCount: Int) -> String
+    ? "Exports Rules.assignNextTeam."
+    Rules.assignNextTeam(redCount, blueCount)
+
+verify assignNextTeam
+    assignNextTeam(0, 0) => "red"
+    assignNextTeam(1, 0) => "blue"
+
+fn shouldOpenDeadlineOnJoin(phase: String, hasChosenPack: Bool, hasDeadline: Bool, voteCount: Int, playerCount: Int) -> Bool
+    ? "Exports Votes.shouldOpenDeadlineOnJoin."
+    Votes.shouldOpenDeadlineOnJoin(phase, hasChosenPack, hasDeadline, voteCount, playerCount)
+
+verify shouldOpenDeadlineOnJoin
+    shouldOpenDeadlineOnJoin("lobby", false, false, 1, 2) => true
+    shouldOpenDeadlineOnJoin("lobby", false, true, 1, 2) => false
+
+fn formatClock(seconds: Int) -> String
+    ? "Exports View.formatClock."
+    View.formatClock(seconds)
+
+verify formatClock
+    formatClock(0) => "00:00"
+    formatClock(65) => "01:05"
+
+fn formatAccuracy(correct: Int, misses: Int) -> String
+    ? "Exports View.formatAccuracy."
+    View.formatAccuracy(correct, misses)
+
+verify formatAccuracy
+    formatAccuracy(0, 0) => "—"
+    formatAccuracy(3, 1) => "75%"
+
+fn splitNonEmpty(raw: String, sep: String) -> List<String>
+    ? "Splits raw by sep, returning [] for empty strings."
+    match raw == ""
+        true -> []
+        false -> String.split(raw, sep)
+
+verify splitNonEmpty
+    splitNonEmpty("", "\n") => []
+    splitNonEmpty("a\nb", "\n") => ["a", "b"]
+
+fn parseIntOr(raw: String, fallback: Int) -> Int
+    ? "Parses an Int string or returns fallback."
+    Result.withDefault(Int.fromString(raw), fallback)
+
+verify parseIntOr
+    parseIntOr("42", 0) => 42
+    parseIntOr("bad", 9) => 9
+
+fn parseIntsAcc(parts: List<String>, acc: List<Int>) -> List<Int>
+    ? "Parses a list of decimal strings into Ints."
+    match parts
+        [] -> List.reverse(acc)
+        [head, ..tail] -> parseIntsAcc(tail, List.prepend(parseIntOr(head, 0), acc))
+
+verify parseIntsAcc
+    parseIntsAcc([], []) => []
+    parseIntsAcc(["10", "0", "3"], []) => [10, 0, 3]
+
+fn intsToStringsAcc(xs: List<Int>, acc: List<String>) -> List<String>
+    ? "Formats a list of Ints as decimal strings."
+    match xs
+        [] -> List.reverse(acc)
+        [head, ..tail] -> intsToStringsAcc(tail, List.prepend(String.fromInt(head), acc))
+
+verify intsToStringsAcc
+    intsToStringsAcc([], []) => []
+    intsToStringsAcc([9174, 826], []) => ["9174", "826"]
+
+fn shuffleCsv(itemsNl: String, seed: Int) -> String
+    ? "Shuffles newline-separated items deterministically via Rng.seededShuffle."
+    String.join(Rng.seededShuffle(splitNonEmpty(itemsNl, "\n"), seed), "\n")
+
+verify shuffleCsv
+    shuffleCsv("", 42) => ""
+    shuffleCsv("europe", 42) => "europe"
+    shuffleCsv("a\nb\nc", 42) == shuffleCsv("a\nb\nc", 42) => true
+
+fn pickTicketCsv(ticketsNl: String, rollValueBps: Int) -> String
+    ? "Picks one ticket proportionally from newline-separated tickets (empty string if pool empty)."
+    Option.withDefault(Rng.pickTicketBps(splitNonEmpty(ticketsNl, "\n"), rollValueBps), "")
+
+verify pickTicketCsv
+    pickTicketCsv("", 5000) => ""
+    pickTicketCsv("europe", 9999) => "europe"
+    pickTicketCsv("x\nx\nx\ny", 7400) => "x"
+    pickTicketCsv("x\nx\nx\ny", 7500) => "y"
+
+fn isUnanimousCsv(votesNl: String, playersNl: String) -> Bool
+    ? "Checks unanimous consent from newline-separated votes and player ids."
+    Votes.isUnanimous(splitNonEmpty(votesNl, "\n"), splitNonEmpty(playersNl, "\n"))
+
+verify isUnanimousCsv
+    isUnanimousCsv("", "") => false
+    isUnanimousCsv("a\nb", "a\nb") => true
+    isUnanimousCsv("a", "a\nb") => false
+
+fn toggleLobbyVoteCsv(votesNl: String, voterId: String, playersNl: String) -> String
+    ? "Toggles voterId's lobby vote over newline-separated lists."
+    String.join(Votes.toggleLobbyVote(splitNonEmpty(votesNl, "\n"), voterId, splitNonEmpty(playersNl, "\n")), "\n")
+
+verify toggleLobbyVoteCsv
+    toggleLobbyVoteCsv("", "a", "a\nb") => "a"
+    toggleLobbyVoteCsv("a", "a", "a\nb") => ""
+
+fn parsePackVotesAcc(lines: List<String>, acc: List<Votes.PackVoteEntry>) -> List<Votes.PackVoteEntry>
+    ? "Parses playerId\\tpackId lines into PackVoteEntry records."
+    match lines
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match String.split(head, "\t")
+            [pid, pk] -> parsePackVotesAcc(tail, List.prepend(Votes.PackVoteEntry(playerId = pid, packId = pk), acc))
+            _ -> parsePackVotesAcc(tail, acc)
+
+verify parsePackVotesAcc
+    parsePackVotesAcc([], []) => []
+    parsePackVotesAcc(["a\teurope"], []) => [Votes.PackVoteEntry(playerId = "a", packId = "europe")]
+
+fn formatPackVotesAcc(entries: List<Votes.PackVoteEntry>, acc: List<String>) -> List<String>
+    ? "Encodes PackVoteEntry records as playerId\\tpackId lines."
+    match entries
+        [] -> List.reverse(acc)
+        [head, ..tail] -> formatPackVotesAcc(tail, List.prepend("{head.playerId}\t{head.packId}", acc))
+
+verify formatPackVotesAcc
+    formatPackVotesAcc([], []) => []
+    formatPackVotesAcc([Votes.PackVoteEntry(playerId = "a", packId = "europe")], []) => ["a\teurope"]
+
+fn boolStr(b: Bool) -> String
+    ? "Encodes Bool as \"1\" or \"0\" for compact boundary frames."
+    match b
+        true -> "1"
+        false -> "0"
+
+verify boolStr
+    boolStr(true) => "1"
+    boolStr(false) => "0"
+
+fn applyPackVoteFrame(votesLines: String, voterId: String, packId: String, playersNl: String, hasDeadline: Bool) -> String
+    ? "Runs Votes.applyPackVote and returns openDeadline\\trollNow\\tnoop\\n<encoded votes>."
+    out = Votes.applyPackVote(parsePackVotesAcc(splitNonEmpty(votesLines, "\n"), []), voterId, packId, splitNonEmpty(playersNl, "\n"), hasDeadline)
+    header = "{boolStr(out.openDeadline)}\t{boolStr(out.rollNow)}\t{boolStr(out.noop)}"
+    body = String.join(formatPackVotesAcc(out.votes, []), "\n")
+    match body == ""
+        true -> header
+        false -> "{header}\n{body}"
+
+verify applyPackVoteFrame
+    applyPackVoteFrame("", "a", "europe", "a", false) => "0\t0\t0\na\teurope"
+    applyPackVoteFrame("a\teurope", "a", "europe", "a\nb", true) => "0\t0\t1\na\teurope"
+    applyPackVoteFrame("a\teurope", "b", "asia", "a\nb", true) => "0\t1\t0\na\teurope\nb\tasia"
+
+fn settleDepartureFrame(playersNl: String, departedId: String, hostId: String, lastHostId: String, phase: String, lobbyVotesNl: String, packVotesLines: String, hasChosenPack: Bool, hasDeadline: Bool) -> String
+    ? "Runs Votes.settleSeatDeparture and returns a 5-line frame: flags, players, lobbyVotes, packVotes, hosts."
+    hOpt = match hostId == ""
+        true -> Option.None
+        false -> Option.Some(hostId)
+    lhOpt = match lastHostId == ""
+        true -> Option.None
+        false -> Option.Some(lastHostId)
+    out = Votes.settleSeatDeparture(splitNonEmpty(playersNl, "\n"), departedId, hOpt, lhOpt, phase, splitNonEmpty(lobbyVotesNl, "\n"), parsePackVotesAcc(splitNonEmpty(packVotesLines, "\n"), []), hasChosenPack, hasDeadline)
+    flags = "{boolStr(out.hostChanged)}\t{boolStr(out.teardown)}\t{boolStr(out.clearDeadline)}\t{boolStr(out.resetToLobby)}\t{boolStr(out.rollPackNow)}"
+    hosts = "{Option.withDefault(out.hostId, "")}\t{Option.withDefault(out.lastHostId, "")}"
+    remStr = String.join(out.remainingPlayers, ",")
+    lvStr = String.join(out.lobbyVotes, ",")
+    pvStr = String.join(formatPackVotesAcc(out.packVotes, []), ";")
+    "{flags}\n{remStr}\n{lvStr}\n{pvStr}\n{hosts}"
+
+verify settleDepartureFrame
+    settleDepartureFrame("a", "a", "a", "", "lobby", "", "", false, false) => "0\t1\t1\t0\t0\n\n\n\n\t"
+    settleDepartureFrame("a\nb", "a", "a", "", "lobby", "", "", false, false) => "1\t0\t1\t0\t0\nb\n\n\nb\ta"
+
+fn parseSweepSeatsAcc(lines: List<String>, acc: List<Votes.SweepSeat>) -> List<Votes.SweepSeat>
+    ? "Parses playerId\\thasStamp\\tlastSeenAt\\tisLive lines into SweepSeat records."
+    match lines
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match String.split(head, "\t")
+            [pid, hs, seen, live] -> parseSweepSeatsAcc(tail, List.prepend(Votes.SweepSeat(playerId = pid, hasStamp = hs == "1", lastSeenAt = parseIntOr(seen, 0), isLive = live == "1"), acc))
+            _ -> parseSweepSeatsAcc(tail, acc)
+
+verify parseSweepSeatsAcc
+    parseSweepSeatsAcc([], []) => []
+    parseSweepSeatsAcc(["p1\t1\t500\t1"], []) => [Votes.SweepSeat(playerId = "p1", hasStamp = true, lastSeenAt = 500, isLive = true)]
+
+fn planGhostSweepFrame(seatsLines: String, nowMs: Int, graceMs: Int, stampIntervalMs: Int) -> String
+    ? "Runs Votes.planGhostSweep and returns <ghostsCsv>\\n<restampIdsCsv>."
+    plan = Votes.planGhostSweep(parseSweepSeatsAcc(splitNonEmpty(seatsLines, "\n"), []), nowMs, graceMs, stampIntervalMs)
+    "{String.join(plan.ghosts, ",")}\n{String.join(plan.restampIds, ",")}"
+
+verify planGhostSweepFrame
+    planGhostSweepFrame("g\t1\t0\t0", 1200001, 1200000, 600000) => "g\n"
+    planGhostSweepFrame("l\t0\t0\t0", 1000000, 1200000, 600000) => "\nl"
+
+fn adjudicateGuessFrame(featureId: String, targetId: String, byPlayer: String, orderLen: Int, foundNl: String, missKeysNl: String, mode: String, playerTargetMisses: Int, isPlayerLockedOut: Bool) -> String
+    ? "Runs Rules.adjudicateGuess and returns emit\\tcorrect\\talreadyFound\\tremaining\\tlockoutMs\\tnextMisses\\tmissKey."
+    res = Rules.adjudicateGuess(featureId, targetId, byPlayer, orderLen, splitNonEmpty(foundNl, "\n"), splitNonEmpty(missKeysNl, "\n"), mode, playerTargetMisses, isPlayerLockedOut)
+    "{boolStr(res.emitVerdict)}\t{boolStr(res.correct)}\t{boolStr(res.alreadyFound)}\t{res.remaining}\t{res.lockoutMs}\t{res.nextPlayerMisses}\t{res.missKey}"
+
+verify adjudicateGuessFrame
+    adjudicateGuessFrame("f1", "f1", "p1", 3, "", "", "coop", 0, false) => "1\t1\t0\t2\t0\t0\t"
+    adjudicateGuessFrame("f9", "f1", "p1", 3, "", "", "versus", 0, false) => "1\t0\t0\t3\t1500\t1\tp1:f9"
+
+fn sanitizeRoundConfigFrame(modeIn: String, timerIn: String, timeLimitIn: Int, hasExplicitHints: Bool, hintsIn: Bool, fallbackHints: Bool, modeChangedToVersus: Bool, modeChangedToCoop: Bool) -> String
+    ? "Runs Rules.sanitizeRoundConfig and returns mode\\ttimer\\ttimeLimitSec\\thints."
+    c = Rules.sanitizeRoundConfig(modeIn, timerIn, timeLimitIn, hasExplicitHints, hintsIn, fallbackHints, modeChangedToVersus, modeChangedToCoop)
+    "{c.mode}\t{c.timer}\t{c.timeLimitSec}\t{boolStr(c.hints)}"
+
+verify sanitizeRoundConfigFrame
+    sanitizeRoundConfigFrame("versus", "stopwatch", 0, false, false, true, true, false) => "versus\tstopwatch\t0\t0"
+    sanitizeRoundConfigFrame("coop", "blitz", 45, false, false, true, false, false) => "coop\tblitz\t60\t1"
+
+fn carrySharesCsv(scoresCsv: String) -> String
+    ? "Runs Rules.computeCarrySharesBps on comma-separated scores and returns comma-separated bps."
+    String.join(intsToStringsAcc(Rules.computeCarrySharesBps(parseIntsAcc(splitNonEmpty(scoresCsv, ","), [])), []), ",")
+
+verify carrySharesCsv
+    carrySharesCsv("") => ""
+    carrySharesCsv("10,0") => "9174,826"
+    carrySharesCsv("0,0") => "5000,5000"
+
+fn pickCarryWinnerCsv(scoresCsv: String, wheelSeed: Int) -> Int
+    ? "Runs Rules.pickCarryWinnerIndex on comma-separated scores."
+    Rules.pickCarryWinnerIndex(parseIntsAcc(splitNonEmpty(scoresCsv, ","), []), wheelSeed)
+
+verify pickCarryWinnerCsv
+    pickCarryWinnerCsv("10,0", 42) == Rules.pickCarryWinnerIndex([10, 0], 42) => true
+    pickCarryWinnerCsv("", 42) => 0
+
+fn buildHudFrame(isBlitz: Bool, elapsedSec: Int, remainingSec: Int, foundCount: Int, totalCount: Int, correct: Int, misses: Int, streak: Int, lockoutRemainingMs: Int, stalemateSec: Int, lobbyVoteCount: Int, playerCount: Int, redScore: Int, blueScore: Int) -> String
+    ? "Runs View.buildHudView and returns a tab-separated HUD frame."
+    h = View.buildHudView(isBlitz, elapsedSec, remainingSec, foundCount, totalCount, correct, misses, streak, lockoutRemainingMs, stalemateSec, lobbyVoteCount, playerCount, redScore, blueScore)
+    "{h.clockText}\t{h.accuracyText}\t{h.foundText}\t{h.comboText}\t{h.menuLabel}\t{h.lockoutText}\t{h.stalemateText}\t{h.redPct}\t{h.bluePct}"
+
+verify buildHudFrame
+    buildHudFrame(false, 65, 0, 2, 10, 2, 1, 2, 0, 0, 1, 3, 0, 0) => "01:05\t67%\t2 / 10\t🔥 x2\tMenu 1/3\t\t\t50\t50"
+
+fn parsePatchesAcc(lines: List<String>, acc: List<View.RegionPatch>) -> List<View.RegionPatch>
+    ? "Parses prior RegionPatch tab-separated lines."
+    match lines
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match String.split(head, "\t")
+            [fid, fnd, tier, tm, tgt, sh] -> parsePatchesAcc(tail, List.prepend(View.RegionPatch(featureId = fid, found = fnd == "1", heatTier = parseIntOr(tier, 0), team = tm, isTarget = tgt == "1", showHint = sh == "1"), acc))
+            _ -> parsePatchesAcc(tail, acc)
+
+verify parsePatchesAcc
+    parsePatchesAcc([], []) => []
+    parsePatchesAcc(["f1\t1\t2\tred\t0\t0"], []) => [View.RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "red", isTarget = false, showHint = false)]
+
+fn parseEntriesAcc(lines: List<String>, acc: List<View.RegionTintEntry>) -> List<View.RegionTintEntry>
+    ? "Parses RegionTintEntry tab-separated lines."
+    match lines
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match String.split(head, "\t")
+            [fid, ms, tm] -> parseEntriesAcc(tail, List.prepend(View.RegionTintEntry(featureId = fid, misses = parseIntOr(ms, 0), team = tm), acc))
+            _ -> parseEntriesAcc(tail, acc)
+
+verify parseEntriesAcc
+    parseEntriesAcc([], []) => []
+    parseEntriesAcc(["f1\t2\tred"], []) => [View.RegionTintEntry(featureId = "f1", misses = 2, team = "red")]
+
+fn formatPatchesAcc(patches: List<View.RegionPatch>, acc: List<String>) -> List<String>
+    ? "Formats RegionPatch records as tab-separated lines."
+    match patches
+        [] -> List.reverse(acc)
+        [p, ..tail] -> formatPatchesAcc(tail, List.prepend("{p.featureId}\t{boolStr(p.found)}\t{p.heatTier}\t{p.team}\t{boolStr(p.isTarget)}\t{boolStr(p.showHint)}", acc))
+
+verify formatPatchesAcc
+    formatPatchesAcc([], []) => []
+    formatPatchesAcc([View.RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "red", isTarget = false, showHint = false)], []) => ["f1\t1\t2\tred\t0\t0"]
+
+fn diffPatchesFrame(prevLines: String, entriesLines: String, targetId: String, hintActive: Bool) -> String
+    ? "Runs View.diffRegionPatches and returns newline-separated changed patches."
+    tOpt = match targetId == ""
+        true -> Option.None
+        false -> Option.Some(targetId)
+    out = View.diffRegionPatches(parsePatchesAcc(splitNonEmpty(prevLines, "\n"), []), parseEntriesAcc(splitNonEmpty(entriesLines, "\n"), []), tOpt, hintActive)
+    String.join(formatPatchesAcc(out, []), "\n")
+
+verify diffPatchesFrame
+    diffPatchesFrame("", "f1\t2\t", "", false) => "f1\t1\t2\t\t0\t0"
+    diffPatchesFrame("f1\t1\t2\t\t0\t0", "f1\t2\t", "", false) => ""

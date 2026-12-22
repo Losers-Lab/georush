@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "branch": "exp/aver",
+  "toolchain": {
+    "aver": "0.40.0",
+    "averCert": "0.1.9",
+    "lean": "leanprover/lean4:v4.35.0",
+    "target": "wasm-gc"
+  },
+  "contractsSha256": "2c0a1a6df22ae65b4d519d44316ed6c31af22b6055ab8bf352d5ae3f05d67187",
+  "toolchainDocSha256": "5316e01fc7d3822617c93e7e909bf1d8fa58a34d579039eb7ae856948fd86f8d",
+  "lawApproval": {
+    "approvedBy": "Carbon",
+    "reason": "Finalize production 5-module aver-core manifest after removing temporary spike.av and completing aver-cert verify",
+    "updatedAt": "2026-12-22T19:38:52.623Z"
+  },
+  "sources": {
+    "aver-core/src/georush.av": "e2aa199ac04a44ed7e49b1c0568e57de681d6b2d95e9b11e76df6e0fdd349f5b",
+    "aver-core/src/rng.av": "c882ddbe29e069c88c47f3a4e0215329f382dfa7f9bdf09826276c21d2f17a16",
+    "aver-core/src/rules.av": "c2f35ef16d76c3606308567779a4d68662a05aae24460d71952437ec76062cdc",
+    "aver-core/src/view.av": "af0ea8d0c30a921571396d866bdec409671ea8e38c4fd998ea80f1979f18fbf3",
+    "aver-core/src/votes.av": "42f384280f0fda154878b5684cfc12dbe6060ebd0e2f10d5f849c571d0142fda"
+  },
+  "lawBlocks": {
+    "aver-core/src/rng.av#rollBps.rollBounded": "7d0e172bf16fd4a0053239ff8f844d7f2795fb819a6b759f8182dfd5af62c815",
+    "aver-core/src/rng.av#seededShuffle.preservesEmptyAndSingleton": "6dd05a08a33e1028e60e31c98ab8984c998a4c2431064cabea95e0c67b02bfda",
+    "aver-core/src/rng.av#seededShuffle.preservesLength": "415864bfd96dd5b0653e64b7fbd8581bc91f99405593eb1e767a1743a65ea80e",
+    "aver-core/src/rng.av#pickTicketBps.emptyPoolIsNone": "91205f94ee6b14e6998a758da1dc9081496d6eb84bddd60c07360eb3856b1fe2",
+    "aver-core/src/rng.av#pickTicketBps.singletonAlwaysPicked": "3954047ba9e9533a06683c95430d68a2637cc9052d98ffae090053190fa322b5",
+    "aver-core/src/rng.av#pickTicketBps.pickedIsMember": "9504b2342c1854b48478c003469aaec0f70dc02660749a21bbcc0eb7d45dc8ce",
+    "aver-core/src/rules.av#heatTier.heatTierBounded": "46a766557b3d31bccf2b32450220cde0a4fa3db1592251d28c59ae88b6aac6f4",
+    "aver-core/src/rules.av#heatTier.heatTierMonotone": "a5de7d9b17f8537d7a3a38c33abf120c1d452cf92ef4d5a216d4048e434a88dc",
+    "aver-core/src/rules.av#accuracyBps.accuracyBounded": "92271c5890ff3e17785a08c3a773ede15267941666bea50db2f98ea9a4650548",
+    "aver-core/src/rules.av#accuracyBps.zeroMissesIsPerfect": "e823f772896b590d2df38b1b63c02f9116a86e6e3262fc72f0d579e1576505d3",
+    "aver-core/src/rules.av#versusLockoutMs.lockoutBoundedAndMonotone": "d945fa4159898cad8c0f97fb52850563b4608dcb8a5a9c67d68cc8c8557d23ca",
+    "aver-core/src/rules.av#sanitizeLockoutMs.dropsForgedLockouts": "3bf8f818c39e5221cf17cbf0fcbbe6d2508c6f304d189f84e2156791858d0fa0",
+    "aver-core/src/rules.av#sanitizeLockoutMs.preservesSaneLockouts": "6d4438f6c71eda8d660d54653605a0ede2543a0876b4889d529474177679f1de",
+    "aver-core/src/rules.av#computeHintActive.versusMissesNeverFarmHints": "d0d160182bdf6766fad8174999a2fa169de4df7435de8b2f617b2524298deb5d",
+    "aver-core/src/rules.av#computeHintActive.coopHintsAtThreeMisses": "9287fd35009bded92fcdc10da3541782cfdcf4aa07384706ea38a02fc83ba3eb",
+    "aver-core/src/rules.av#pickCarryWinnerIndex.carryWinnerInBounds": "5e5e174d28cc2ce0fe345671c06706866ae313dcf7278daace64df9e56848f58",
+    "aver-core/src/view.av#formatClock.zeroAndPositiveClocksHaveColon": "e24d4631688fb96c15ee8fae936dc63b49c92dd11b2134a0fc68c9ff38a81824",
+    "aver-core/src/view.av#buildHudView.versusSplitSumsAtMostHundred": "c711892634105311302fce46fba4e048ebfe74c07e38e2a87f7bdc4968df77ec",
+    "aver-core/src/votes.av#isUnanimous.emptyRoomNeverUnanimous": "6afdfff78388e7bc96f68406d722c1ed356e3595fad03b1bed32ac7279eebf3b",
+    "aver-core/src/votes.av#isUnanimous.soloVoterIsUnanimous": "a9f98122bd2ed4c2df991fd45a9ea703ce20d493e9914253bf6b57749dd5a954",
+    "aver-core/src/votes.av#toggleLobbyVote.doubleToggleCancels": "65afe77951be0d12035abcd51c33ea2824fe7208baa0f3fed89f760d4b1e86b3",
+    "aver-core/src/votes.av#toggleLobbyVote.purgesDepartedVoters": "43506c7e42636dad7d1204d6277a99e7e8393d37083d9cb57a99844e96fc7983",
+    "aver-core/src/votes.av#planGhostSweep.neverEvictsLiveOrUnstamped": "a6aebafe9d38a23f39aab7dda00523fab3a40a5d2c7d4575974031979b793507"
+  },
+  "artifacts": {
+    "aver-core/dist/georush.wasm": {
+      "sha256": "cd8bb57b7271f2bd285dff60446e738cc7bcb75255af58f30a5638a897db717c",
+      "bytes": 28205
+    },
+    "aver-core/dist/cert/cert-manifest.json": {
+      "sha256": "2b6b3cf67903025997dea49c311613de6c962bc849622d8c87afa08e0978750c",
+      "bytes": 69007
+    }
+  },
+  "traces": {
+    "aver-core/traces/coop-round-and-tint.json": "acd22b949fed618bdbcb757e0c2d3002e7d8eeb3472827688f50db932c1141d5",
+    "aver-core/traces/versus-and-blitz.json": "58698c27cc9c393985cc1a9c69f62fc219ee497b87787088fd9bcb2cad20878d",
+    "aver-core/traces/votes-and-disconnects.json": "f49f680bd34ffc0f1897c809ec6e7c82197875475420b8a111505a7152958222"
+  },
+  "verification": {
+    "averAudit": "5 modules | 0 check errors | 0 verify failures | 0 format",
+    "averVerifyWasmGc": "5 modules | 131 blocks | 585/615 cases passed | 0 failed | 30 skipped by when",
+    "averCertVerify": {
+      "status": "CERTIFIED",
+      "level": "L1",
+      "certifiedFunctions": 87,
+      "sourceLevelOnlyFunctions": 24,
+      "lawClaimsCredited": 10,
+      "lawClaimsTotal": 19,
+      "bridgedLawsCredited": 5,
+      "bridgedLawsTotal": 17,
+      "sourceBridgesCredited": 41,
+      "sourceBridgesTotal": 68,
+      "wasmRawBytes": 28205,
+      "wasmGzip9Bytes": 10090
+    },
+    "unitTests": "61/61 passed",
+    "packsValidate": "11 packs / 461 features valid",
+    "verifyRoomLocal": "28/29 passed (1 expected local fail: fake instance id refused requires DISCORD_BOT_TOKEN)",
+    "playwrightSmoke": "3/3 passed",
+    "traceCasesRan": 41,
+    "traceCasesPassed": 41
+  },
+  "escalations": [
+    {
+      "owner": "Carbon / Neon",
+      "category": "lean-law-claim-sorryAx",
+      "status": "open",
+      "items": [
+        "Rng.pickTicketBps.pickedIsMember",
+        "Votes.toggleLobbyVote.purgesDepartedVoters",
+        "Rules.heatTier.heatTierBounded",
+        "Rules.sanitizeLockoutMs.dropsForgedLockouts",
+        "Rules.sanitizeLockoutMs.preservesSaneLockouts",
+        "Rules.computeHintActive.versusMissesNeverFarmHints",
+        "Rules.pickCarryWinnerIndex.carryWinnerInBounds",
+        "View.formatClock.zeroAndPositiveClocksHaveColon",
+        "View.buildHudView.versusSplitSumsAtMostHundred"
+      ],
+      "note": "Byte-level artifact is CERTIFIED (87/87 admitted functions via leanchecker --fresh under Lean 4.35.0), and all 23 verify laws pass exhaustively on VM + wasm-gc. These 9 universal Lean law-claims (plus 27 source-bridges, largely Int-interpolation/Option-eq/recursive helpers) depend on sorryAx and need Carbon/Neon `because` lemmas, `induction` hints, or `plans [...]` tactic scripts to reach full universal credit without weakening any law."
+    }
+  ]
+}

@@ -1,0 +1,157 @@
+module Rng
+    intent = "Deterministic 32-bit PRNG, basis-point roll, Fisher-Yates-style shuffle, and proportional ticket pick."
+    effects []
+    exposes [nextSeed, rollBps, seededShuffle, pickTicketBps]
+
+fn normalizeSeed(seed: Int) -> Int
+    ? "Wraps any integer seed into the unsigned 32-bit range 0..4294967295."
+    m = Int.mod(seed, 4294967296)
+    match m < 0
+        true -> m + 4294967296
+        false -> m
+
+verify normalizeSeed
+    normalizeSeed(0) => 0
+    normalizeSeed(42) => 42
+    normalizeSeed(0 - 1) => 4294967295
+    normalizeSeed(4294967296) => 0
+
+fn nextSeed(seed: Int) -> Int
+    ? "Advances a deterministic 32-bit LCG state with xorshift high-bit mixing (aver-cert admitted)."
+    s0 = normalizeSeed(seed)
+    s1 = Int.mod(s0 * 1664525 + 1013904223, 4294967296)
+    s2 = Bits.xor(s1, Int.div(s1, 65536))
+    s3 = Int.mod(s2 * 2246822519, 4294967296)
+    Bits.xor(s3, Int.div(s3, 32768))
+
+verify nextSeed
+    nextSeed(0) == nextSeed(0) => true
+    Bool.and(nextSeed(42) >= 0, nextSeed(42) < 4294967296) => true
+    nextSeed(1) != nextSeed(2) => true
+
+fn rollBps(seed: Int) -> Int
+    ? "Maps a seed deterministically to basis points in 0..9999."
+    Int.mod(nextSeed(seed), 10000)
+
+verify rollBps
+    Bool.and(rollBps(0) >= 0, rollBps(0) < 10000) => true
+    rollBps(42) == rollBps(42) => true
+    Bool.and(rollBps(999999) >= 0, rollBps(999999) < 10000) => true
+
+verify rollBps law rollBounded
+    given seed: Int = [0, 1, 42, 123456, 2147483647]
+    Bool.and(rollBps(seed) >= 0, rollBps(seed) < 10000) holds
+
+fn pickAt(items: List<String>, idx: Int) -> Option<String>
+    ? "Returns the element at zero-based index idx, or None if out of bounds."
+    match items
+        [] -> Option.None
+        [head, ..tail] -> match idx <= 0
+            true -> Option.Some(head)
+            false -> pickAt(tail, idx - 1)
+
+verify pickAt
+    pickAt([], 0) => Option.None
+    pickAt(["a", "b", "c"], 0) => Option.Some("a")
+    pickAt(["a", "b", "c"], 2) => Option.Some("c")
+    pickAt(["a", "b", "c"], 3) => Option.None
+
+fn removeAtAcc(items: List<String>, idx: Int, acc: List<String>) -> List<String>
+    ? "Tail-recursively removes the element at index idx while preserving order."
+    match items
+        [] -> List.reverse(acc)
+        [head, ..tail] -> match idx == 0
+            true -> List.concat(List.reverse(acc), tail)
+            false -> removeAtAcc(tail, idx - 1, List.prepend(head, acc))
+
+verify removeAtAcc
+    removeAtAcc(["a", "b", "c"], 0, []) => ["b", "c"]
+    removeAtAcc(["a", "b", "c"], 1, []) => ["a", "c"]
+    removeAtAcc(["a", "b", "c"], 2, []) => ["a", "b"]
+
+fn shuffleLoop(remaining: List<String>, state: Int, acc: List<String>) -> List<String>
+    ? "Repeatedly draws a pseudo-random element from remaining into acc."
+    len = List.len(remaining)
+    match len <= 0
+        true -> List.reverse(acc)
+        false -> shuffleStep(remaining, nextSeed(state), len, acc)
+
+verify shuffleLoop
+    shuffleLoop([], 42, []) => []
+    shuffleLoop(["x"], 42, []) => ["x"]
+
+fn shuffleStep(remaining: List<String>, nextState: Int, len: Int, acc: List<String>) -> List<String>
+    ? "Picks one index from remaining using nextState and recurses on the rest."
+    idx = Result.withDefault(Int.mod(nextState, len), 0)
+    match pickAt(remaining, idx)
+        Option.None -> List.reverse(acc)
+        Option.Some(chosen) -> shuffleLoop(removeAtAcc(remaining, idx, []), nextState, List.prepend(chosen, acc))
+
+verify shuffleStep
+    shuffleStep(["only"], 123, 1, []) => ["only"]
+    List.len(shuffleStep(["a", "b"], 5, 2, [])) => 2
+
+fn seededShuffle(items: List<String>, seed: Int) -> List<String>
+    ? "Deterministically shuffles items using seed without mutating order semantics."
+    match List.len(items) <= 1
+        true -> items
+        false -> shuffleLoop(items, nextSeed(seed), [])
+
+verify seededShuffle
+    seededShuffle([], 42) => []
+    seededShuffle(["europe"], 42) => ["europe"]
+    seededShuffle(["f1", "f2", "f3", "f4"], 42) == seededShuffle(["f1", "f2", "f3", "f4"], 42) => true
+    List.len(seededShuffle(["f1", "f2", "f3", "f4"], 42)) => 4
+
+verify seededShuffle law preservesEmptyAndSingleton
+    given seed: Int = [0, 7, 99999]
+    given item: String = ["europe", "asia"]
+    Bool.and(seededShuffle([], seed) == [], seededShuffle([item], seed) == [item]) holds
+
+verify seededShuffle law preservesLength
+    given xs: List<String> = [[], ["f1"], ["f1", "f2"], ["f1", "f2", "f3", "f4"]]
+    given seed: Int = [0, 1, 42, 98765]
+    List.len(seededShuffle(xs, seed)) => List.len(xs)
+
+fn clampBps(value: Int) -> Int
+    ? "Clamps an integer roll value into the valid basis-point interval 0..9999."
+    Int.min(9999, Int.max(0, value))
+
+verify clampBps
+    clampBps(0 - 10) => 0
+    clampBps(0) => 0
+    clampBps(4999) => 4999
+    clampBps(15000) => 9999
+
+fn pickTicketBps(tickets: List<String>, rollValueBps: Int) -> Option<String>
+    ? "Selects one ticket proportionally by mapping clamped rollValueBps (0..9999) onto tickets."
+    len = List.len(tickets)
+    match len <= 0
+        true -> Option.None
+        false -> pickAt(tickets, Int.min(len - 1, Int.div(clampBps(rollValueBps) * len, 10000)))
+
+verify pickTicketBps
+    pickTicketBps([], 5000) => Option.None
+    pickTicketBps(["europe"], 9999) => Option.Some("europe")
+    pickTicketBps(["a", "b", "c"], 0) => Option.Some("a")
+    pickTicketBps(["a", "b", "c"], 3400) => Option.Some("b")
+    pickTicketBps(["a", "b", "c"], 6700) => Option.Some("c")
+    pickTicketBps(["x", "x", "x", "y"], 7400) => Option.Some("x")
+    pickTicketBps(["x", "x", "x", "y"], 7500) => Option.Some("y")
+
+verify pickTicketBps law emptyPoolIsNone
+    given roll: Int = [-10, 0, 5000, 9999, 15000]
+    pickTicketBps([], roll) => Option.None
+
+verify pickTicketBps law singletonAlwaysPicked
+    given ticket: String = ["europe", "us-states"]
+    given roll: Int = [-5, 0, 4999, 9999, 12000]
+    pickTicketBps([ticket], roll) => Option.Some(ticket)
+
+verify pickTicketBps law pickedIsMember
+    given tickets: List<String> = [["europe"], ["europe", "asia"], ["europe", "europe", "europe", "asia"]]
+    given roll: Int = [0, 2499, 5000, 7499, 9999]
+    match pickTicketBps(tickets, roll)
+        Option.None -> false
+        Option.Some(chosen) -> List.contains(tickets, chosen)
+    holds

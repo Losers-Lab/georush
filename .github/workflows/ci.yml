@@ -27,5 +27,7 @@ jobs:
         run: npx --prefix worker tsc --noEmit -p worker/tsconfig.json
       - name: Unit tests
         run: npm test
+      - name: Aver proof-manifest, law drift & deterministic trace replay gate
+        run: npm run aver:manifest
       - name: Validate shipped packs
         run: npm run packs:validate

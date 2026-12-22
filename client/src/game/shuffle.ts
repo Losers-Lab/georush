@@ -1,24 +1,23 @@
+import { getAverCore } from "../../../aver-core/bridge/aver-bridge.mjs";
+
 export function seededShuffle<T>(items: readonly T[], seed: number): T[] {
-  const out = items.slice();
-  const random = mulberry32(seed);
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(random() * (i + 1));
-    [out[i], out[j]] = [out[j]!, out[i]!];
+  if (items.length <= 1) {
+    return items.slice();
   }
-  return out;
+  const indexKeys = items.map((_, i) => String(i));
+  const shuffledKeys = getAverCore().seededShuffleStrings(indexKeys, seed);
+  return shuffledKeys.map((k) => items[Number(k)]!);
 }
 
 export function randomSeed(): number {
   return crypto.getRandomValues(new Uint32Array(1))[0]!;
 }
 
-/** Shared seeded PRNG — the one copy every deterministic animation draws from. */
+/** Shared seeded PRNG — backed by Aver's deterministic Rng.nextSeed. */
 export function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
+  let state = seed;
   return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    state = getAverCore().nextSeed(state);
+    return (state >>> 0) / 4294967296;
   };
 }

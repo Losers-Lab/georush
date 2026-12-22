@@ -1,3 +1,5 @@
+import { getAverCore } from "../aver-core/bridge/aver-bridge.mjs";
+
 export type GameMode = "coop" | "versus";
 export type TeamId = "red" | "blue";
 export type TimerMode = "stopwatch" | "blitz";
@@ -26,16 +28,19 @@ export const DEFAULT_ROUND_CONFIG: RoundConfig = {
 
 export function sanitizeRoundConfig(raw: unknown, fallback: RoundConfig = DEFAULT_ROUND_CONFIG): RoundConfig {
   const src = (raw ?? {}) as Partial<RoundConfig>;
-  const mode: GameMode = src.mode === "versus" ? "versus" : "coop";
-  const timer: TimerMode = src.timer === "blitz" ? "blitz" : "stopwatch";
-  let timeLimitSec: number | undefined;
-  if (timer === "blitz") {
-    const v = typeof src.timeLimitSec === "number" ? src.timeLimitSec : 60;
-    timeLimitSec = (BLITZ_PRESETS as readonly number[]).includes(v) ? v : 60;
-  }
-  const hints = typeof src.hints === "boolean" ? src.hints : (fallback.hints ?? true);
-  const config: RoundConfig = { mode, timer, hints };
-  if (timeLimitSec !== undefined) config.timeLimitSec = timeLimitSec;
+  const hasExplicitHints = typeof src.hints === "boolean";
+  const clean = getAverCore().sanitizeRoundConfig({
+    modeIn: typeof src.mode === "string" ? src.mode : "",
+    timerIn: typeof src.timer === "string" ? src.timer : "",
+    timeLimitIn: typeof src.timeLimitSec === "number" ? src.timeLimitSec : 60,
+    hasExplicitHints,
+    hintsIn: hasExplicitHints ? Boolean(src.hints) : false,
+    fallbackHints: fallback.hints ?? true,
+    modeChangedToVersus: false,
+    modeChangedToCoop: false,
+  });
+  const config: RoundConfig = { mode: clean.mode, timer: clean.timer, hints: clean.hints };
+  if (clean.timer === "blitz") config.timeLimitSec = clean.timeLimitSec;
   if (typeof src.strikes === "number") config.strikes = src.strikes;
   else if (src.strikes === null) config.strikes = null;
   if (src.modifier === "borderless" || src.modifier === "fog" || src.modifier === "normal") {
@@ -54,7 +59,7 @@ export function assignNextTeam(
     if (teams[id] === "red") red += 1;
     else if (teams[id] === "blue") blue += 1;
   }
-  return red <= blue ? "red" : "blue";
+  return getAverCore().assignNextTeam(red, blue);
 }
 
 export function ensureTeamsPopulated(
@@ -91,8 +96,7 @@ export function balanceTeams(
 }
 
 export function computeBlitzDeltaMs(correct: boolean, nextStreak: number): number {
-  if (!correct) return BLITZ_MISS_MS;
-  return nextStreak >= 2 ? BLITZ_COMBO_HIT_MS : BLITZ_HIT_MS;
+  return getAverCore().computeBlitzDeltaMs(correct, nextStreak);
 }
 
 /**
@@ -101,9 +105,7 @@ export function computeBlitzDeltaMs(correct: boolean, nextStreak: number): numbe
  * Only the misser is locked — teammates and opponents keep playing.
  */
 export function versusLockoutMs(missCount: number): number {
-  if (missCount <= 1) return 1_500;
-  if (missCount === 2) return 3_000;
-  return 5_000;
+  return getAverCore().versusLockoutMs(missCount);
 }
 
 export function computeTeamScores(

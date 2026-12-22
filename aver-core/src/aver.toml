@@ -1,0 +1,7 @@
+# GeoRush pure Aver core configuration (`aver-core/aver.toml`).
+# All Aver commands run with `--module-root aver-core/src` (or working dir `aver-core/src`).
+# Kept strictly free of WIT/WAC/jco or external Rust provider crates: the core is 100% pure (`effects []`).
+
+[verify]
+step-limit = 1_000_000
+max-cases  = 10_000

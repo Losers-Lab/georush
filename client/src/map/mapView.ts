@@ -5,6 +5,7 @@ import type { GeometryCollection, Topology } from "topojson-specification";
 import type { MapPack } from "../../../shared/mappack";
 import { createElement, sanitizeClipId } from "./svgElement";
 import { PeerCursorLayer } from "./peerCursors";
+import { getAverCore, type AverRegionPatch } from "../../../aver-core/bridge/aver-bridge.mjs";
 
 // Effective minimum click extent in viewBox units; smaller regions get an
 // invisible fat-stroke halo so micro-regions stay clickable without zooming,
@@ -72,6 +73,7 @@ export class MapView {
   private lastCursorSentAt = 0;
   private lastCursorSentPoint: [number, number] = [NaN, NaN];
   private foundIds = new Set<string>();
+  private lastPatches: AverRegionPatch[] = [];
   private hoveredId: string | null = null;
   private targetId: string | null = null;
   private hintOn = false;
@@ -147,6 +149,7 @@ export class MapView {
   loadPack(pack: MapPack, topo: unknown): void {
     this.destroyRegions();
     this.foundIds = new Set();
+    this.lastPatches = [];
     this.targetId = null;
     this.hintOn = false;
     this.userZoomed = false;
@@ -297,27 +300,53 @@ export class MapView {
   ): void {
     const versus = mode === "versus";
     const next = new Set(ids);
-    for (const [id, parts] of this.regions) {
-      const isFound = next.has(id);
-      if (isFound !== this.foundIds.has(id)) {
-        parts.path.classList.toggle("found", isFound);
+    const entries = ids.map((id) => ({
+      featureId: id,
+      misses: missesByRegion[id] ?? 0,
+      team: versus ? (teams[foundBy[id] ?? ""] ?? "") : "",
+    }));
+    const changedPatches = getAverCore().diffRegionPatches(
+      this.lastPatches,
+      entries,
+      this.targetId,
+      this.hintOn,
+    );
+    const patchMap = new Map<string, AverRegionPatch>(
+      this.lastPatches.map((p) => [p.featureId, p]),
+    );
+    for (const patch of changedPatches) {
+      patchMap.set(patch.featureId, patch);
+      const parts = this.regions.get(patch.featureId);
+      if (!parts) {
+        continue;
       }
+      parts.path.classList.toggle("found", patch.found);
       if (versus) {
-        const team = teams[foundBy[id] ?? ""];
-        parts.path.classList.toggle("team-red", isFound && team === "red");
-        parts.path.classList.toggle("team-blue", isFound && team === "blue");
+        parts.path.classList.toggle("team-red", patch.found && patch.team === "red");
+        parts.path.classList.toggle("team-blue", patch.found && patch.team === "blue");
         for (const cls of ["heat-clean", "heat-warm", "heat-hard"]) {
           parts.path.classList.toggle(cls, false);
         }
       } else {
         parts.path.classList.toggle("team-red", false);
         parts.path.classList.toggle("team-blue", false);
-        const tier = heatTier(missesByRegion[id] ?? 0);
+        const clsName = heatTierClass(patch.heatTier);
         for (const cls of ["heat-clean", "heat-warm", "heat-hard"]) {
-          parts.path.classList.toggle(cls, isFound && cls === tier);
+          parts.path.classList.toggle(cls, patch.found && cls === clsName);
         }
       }
     }
+    // Clear any regions that ceased to be found (e.g., round reset).
+    for (const oldId of this.foundIds) {
+      if (!next.has(oldId)) {
+        patchMap.delete(oldId);
+        const parts = this.regions.get(oldId);
+        if (parts) {
+          parts.path.classList.remove("found", "team-red", "team-blue", "heat-clean", "heat-warm", "heat-hard");
+        }
+      }
+    }
+    this.lastPatches = Array.from(patchMap.values());
     for (const [id, helper] of this.helpers) {
       helper.group.classList.toggle("found", next.has(id));
     }
@@ -1289,11 +1318,11 @@ export class MapView {
   }
 }
 
-function heatTier(misses: number): string {
-  if (misses >= 3) {
+function heatTierClass(tier: number): string {
+  if (tier >= 3) {
     return "heat-hard";
   }
-  if (misses >= 1) {
+  if (tier >= 1) {
     return "heat-warm";
   }
   return "heat-clean";

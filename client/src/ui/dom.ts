@@ -1,4 +1,5 @@
 import type { GameState } from "../game/gameClient";
+import { getAverCore } from "../../../aver-core/bridge/aver-bridge.mjs";
 
 export type Screen = {
   update(state: GameState): void;
@@ -27,14 +28,10 @@ export function setText(node: HTMLElement | null, text: string): void {
 }
 
 export function formatClock(totalSeconds: number): string {
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  return getAverCore().formatClock(Math.floor(totalSeconds));
 }
 
 export function accuracyPercent(correct: number, attempts: number): string {
-  if (attempts === 0) {
-    return "—";
-  }
-  return `${Math.round((correct / attempts) * 100)}%`;
+  const misses = Math.max(0, attempts - correct);
+  return getAverCore().formatAccuracy(correct, misses);
 }

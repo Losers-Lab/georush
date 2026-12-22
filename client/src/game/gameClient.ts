@@ -11,6 +11,7 @@ import {
 import type { MapPack } from "../../../shared/mappack";
 import type { CloseInfo, Connection } from "../net/connection";
 import { randomSeed, seededShuffle } from "./shuffle.ts";
+import { getAverCore } from "../../../aver-core/bridge/aver-bridge.mjs";
 
 const HINT_AFTER_MISSES = 3;
 const TICK_MS = 250;
@@ -389,22 +390,14 @@ export class GameClient {
   /** False means the click was swallowed locally and needs its own feedback. */
   guess(featureId: string): boolean {
     const snapshot = this.snapshot;
-    if (!snapshot || snapshot.phase !== "playing") {
-      return false;
-    }
-    // Penalty box: a locked seat's clicks never leave the client, so a
-    // carpet-bombing spree cannot reach the relay at all.
-    if (this.isLockedOut()) {
-      return false;
-    }
-    // Repeat-clicking a region already ruled out for this target must not
-    // flood the relay or tank accuracy; the caller flashes feedback instead.
-    // pendingGuesses closes the <25ms pre-verdict double-click race where two
-    // rapid clicks on the same region both pass the local gate.
     if (
-      snapshot.found.includes(featureId) ||
-      this.missedRegions.has(featureId) ||
-      this.pendingGuesses.has(featureId)
+      !getAverCore().canDispatchGuess(
+        snapshot?.phase ?? "boot",
+        this.isLockedOut(),
+        snapshot?.found.includes(featureId) ?? false,
+        this.missedRegions.has(featureId),
+        this.pendingGuesses.has(featureId),
+      )
     ) {
       return false;
     }
@@ -549,44 +542,26 @@ export class GameClient {
     if (!target) {
       return;
     }
-    const versus = this.config.mode === "versus";
-    if (versus && Date.now() < (this.versusLockoutUntil.get(byPlayer) ?? 0)) {
-      // Penalty box: the locked seat's clicks never become verdicts, so a
-      // carpet-bombing spree cannot reach the relay — or steal a capture.
+    const result = getAverCore().adjudicateGuess({
+      featureId,
+      targetId: target,
+      byPlayer,
+      orderLen: snapshot.order.length,
+      foundIds: snapshot.found,
+      adjudicatedMissKeys: Array.from(this.adjudicatedMisses),
+      mode: this.config.mode,
+      playerTargetMisses: this.versusMissCounts.get(byPlayer) ?? 0,
+      isPlayerLockedOut: Date.now() < (this.versusLockoutUntil.get(byPlayer) ?? 0),
+    });
+    if (!result.emitVerdict) {
       return;
     }
-    if (snapshot.found.includes(featureId)) {
-      // Fast-finger race: the region was solved between this click and its
-      // echo. Acknowledge green without touching anyone's score — the relay
-      // dedupes found[] and every client treats repeat-corrects as flash-only.
-      this.roundGuesses += 1;
-      this.send({
-        t: "verdict",
-        outcome: {
-          featureId,
-          byPlayer,
-          correct: true,
-          remaining: Math.max(0, snapshot.order.length - snapshot.found.length),
-        },
-      });
-      return;
+    if (!result.correct && result.missKey) {
+      this.adjudicatedMisses.add(result.missKey);
     }
-    const correct = featureId === target;
-    // Versus penalty box: consecutive misses on this target lock ONLY the
-    // misser out, escalating 1.5s -> 3s -> 5s. Teammates keep playing.
-    let lockoutMs: number | undefined;
-    if (!correct) {
-      const missKey = `${byPlayer}:${featureId}`;
-      if (this.adjudicatedMisses.has(missKey)) {
-        return;
-      }
-      this.adjudicatedMisses.add(missKey);
-      if (versus) {
-        const count = (this.versusMissCounts.get(byPlayer) ?? 0) + 1;
-        this.versusMissCounts.set(byPlayer, count);
-        lockoutMs = versusLockoutMs(count);
-        this.versusLockoutUntil.set(byPlayer, Date.now() + lockoutMs);
-      }
+    if (result.lockoutMs > 0) {
+      this.versusMissCounts.set(byPlayer, result.nextPlayerMisses);
+      this.versusLockoutUntil.set(byPlayer, Date.now() + result.lockoutMs);
     }
     this.roundGuesses += 1;
     this.send({
@@ -594,9 +569,9 @@ export class GameClient {
       outcome: {
         featureId,
         byPlayer,
-        correct,
-        remaining: Math.max(0, snapshot.order.length - snapshot.found.length - (correct ? 1 : 0)),
-        ...(lockoutMs !== undefined ? { lockoutMs } : {}),
+        correct: result.correct,
+        remaining: result.remaining,
+        ...(result.lockoutMs > 0 ? { lockoutMs: result.lockoutMs } : {}),
       },
     });
   }
@@ -758,13 +733,13 @@ export class GameClient {
    * together once the target survives 12s — a shared stalemate breaker.
    */
   private computeHintActive(target: string | null): boolean {
-    if (!this.hintsEnabled || target === null) {
-      return false;
-    }
-    if (this.config.mode === "versus") {
-      return this.relayNow() - this.targetStartRelay() >= STALEMATE_HINT_MS;
-    }
-    return (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES;
+    return getAverCore().computeHintActive(
+      this.config.mode,
+      this.hintsEnabled,
+      target !== null,
+      target !== null ? (this.missesByTarget.get(target) ?? 0) : 0,
+      this.relayNow() - this.targetStartRelay(),
+    );
   }
 
   /**
@@ -772,11 +747,12 @@ export class GameClient {
    * so the HUD can announce it instead of the outline appearing from nowhere.
    */
   private stalemateHintInSeconds(target: string | null): number | null {
-    if (this.config.mode !== "versus" || !this.hintsEnabled || target === null) {
-      return null;
-    }
-    const remain = STALEMATE_HINT_MS - (this.relayNow() - this.targetStartRelay());
-    return remain > 0 ? Math.ceil(remain / 1000) : null;
+    return getAverCore().stalemateHintSeconds(
+      this.config.mode,
+      this.hintsEnabled,
+      target !== null,
+      this.relayNow() - this.targetStartRelay(),
+    );
   }
 
   private isHost(): boolean {

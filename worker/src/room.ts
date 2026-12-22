@@ -26,6 +26,7 @@ import { BROKER_SINGLETON } from "./broker";
 import { rejectUpgrade } from "./upgrade";
 import { PACK_IDS } from "../../shared/pack-manifest";
 import { isUnanimous, pickTicket } from "./vote-math";
+import { getAverCore } from "../../aver-core/bridge/aver-bridge.mjs";
 
 // Matches the design-patterns guidance that voice channels are the real ceiling.
 const MAX_PARTICIPANTS = 30;
@@ -400,7 +401,18 @@ export class GameRoom extends DurableObject<Env> {
    */
   private async removeSeat(room: PersistedRoom, playerId: string): Promise<void> {
     const departed = room.players.find((p) => p.id === playerId);
-    room.players = room.players.filter((p) => p.id !== playerId);
+    const settled = getAverCore().settleSeatDeparture({
+      playerIds: room.players.map((p) => p.id),
+      departedId: playerId,
+      hostId: room.hostId,
+      lastHostId: room.lastHostId,
+      phase: room.phase,
+      lobbyVotes: room.lobbyVotes,
+      packVotes: room.packVotes,
+      hasChosenPack: room.chosenPackId !== null,
+      hasDeadline: room.packVoteDeadline !== null,
+    });
+    room.players = room.players.filter((p) => settled.remainingPlayers.includes(p.id));
     if (departed) {
       console.log(JSON.stringify({
         event: "player_leave",
@@ -410,39 +422,31 @@ export class GameRoom extends DurableObject<Env> {
         secondsPlayed: Math.round((Date.now() - departed.joinedAt) / 1000),
       }));
     }
-    if (room.players.length === 0) {
+    if (settled.teardown) {
       await this.teardown();
       return;
     }
-    room.lobbyVotes = room.lobbyVotes.filter((id) => id !== playerId);
-    delete room.packVotes[playerId];
+    room.lobbyVotes = settled.lobbyVotes;
+    room.packVotes = settled.packVotes;
     delete room.teams[playerId];
-    if (Object.keys(room.packVotes).length === 0) {
+    if (settled.clearDeadline) {
       room.packVoteDeadline = null;
     }
-    if (room.players.length <= 1 && room.chosenPackId === null) {
-      // Back down to a solo seat: a rolling window has no audience left to
-      // race, so it closes and the nomination reverts to a pre-selection.
-      room.packVoteDeadline = null;
-    }
-    if (room.hostId === playerId) {
-      room.lastHostId = playerId;
-      room.hostId = room.players[0].id;
-      this.broadcast({ t: "host", hostId: room.hostId });
+    if (settled.hostChanged) {
+      room.lastHostId = settled.lastHostId;
+      room.hostId = settled.hostId;
+      if (room.hostId) {
+        this.broadcast({ t: "host", hostId: room.hostId });
+      }
     }
     // The leaver may have been the only holdout: everyone still present who
     // voted is now a unanimous room, so honor it without another click.
-    if (this.unanimousLobbyVote(room)) {
+    if (settled.resetToLobby) {
       await this.resetToLobby(room);
       return;
     }
     // Same for nominations: the leaver may have been the last missing pick.
-    if (
-      room.phase === "lobby" &&
-      room.chosenPackId === null &&
-      room.packVoteDeadline !== null &&
-      isUnanimous(new Set(Object.keys(room.packVotes)), room.players.map((p) => p.id))
-    ) {
+    if (settled.rollPackNow) {
       await this.resolvePackChoice(room);
       return;
     }
@@ -527,11 +531,13 @@ export class GameRoom extends DurableObject<Env> {
     // A solo nomination sat windowless waiting for company (see packVote):
     // this join is that company, so the countdown starts now.
     if (
-      room.phase === "lobby" &&
-      room.chosenPackId === null &&
-      room.packVoteDeadline === null &&
-      Object.keys(room.packVotes).length > 0 &&
-      room.players.length > 1
+      getAverCore().shouldOpenDeadlineOnJoin(
+        room.phase,
+        room.chosenPackId !== null,
+        room.packVoteDeadline !== null,
+        Object.keys(room.packVotes).length,
+        room.players.length,
+      )
     ) {
       room.packVoteDeadline = Date.now() + PACK_VOTE_WINDOW_MS;
       await this.ctx.storage.setAlarm(room.packVoteDeadline);
@@ -697,22 +703,21 @@ export class GameRoom extends DurableObject<Env> {
     room.tallies[parsed.byPlayer] = tally;
     let timeDeltaMs: number | undefined;
     if (room.config.timer === "blitz" && room.deadlineAt !== null) {
-      room.blitzStreak = parsed.correct ? room.blitzStreak + 1 : 0;
-      timeDeltaMs = computeBlitzDeltaMs(parsed.correct, room.blitzStreak);
-      const limitMs = (room.config.timeLimitSec ?? 60) * 1000;
-      const capMs = Math.max(limitMs * 2, 180_000);
-      room.deadlineAt = Math.min(Date.now() + capMs, room.deadlineAt + timeDeltaMs);
+      const blitz = getAverCore().applyBlitzDeadline(
+        Date.now(),
+        room.deadlineAt,
+        room.config.timeLimitSec ?? 60,
+        parsed.correct,
+        room.blitzStreak,
+      );
+      room.blitzStreak = blitz.nextStreak;
+      timeDeltaMs = blitz.timeDeltaMs;
+      room.deadlineAt = blitz.nextDeadlineMs;
     }
     // remaining was computed pre-push; restamp after bookkeeping.
     // A host-computed versus lockout rides along when sane; anything else
     // is dropped so a forged client cannot invent or stretch a penalty.
-    const lockoutMs =
-      typeof parsed.lockoutMs === "number" &&
-      Number.isFinite(parsed.lockoutMs) &&
-      parsed.lockoutMs > 0 &&
-      parsed.lockoutMs <= 5_000
-        ? Math.round(parsed.lockoutMs)
-        : undefined;
+    const lockoutMs = getAverCore().sanitizeLockoutMs(parsed.lockoutMs) ?? undefined;
     const stamped: GuessOutcome = {
       featureId: parsed.featureId,
       byPlayer: parsed.byPlayer,
@@ -839,12 +844,12 @@ export class GameRoom extends DurableObject<Env> {
     if (!room || room.phase === "lobby") {
       return;
     }
-    const votes = new Set(room.lobbyVotes);
-    if (!votes.delete(playerId)) {
-      votes.add(playerId);
-    }
     // Rebuild in seat order so a voter who already left never lingers.
-    room.lobbyVotes = room.players.filter((p) => votes.has(p.id)).map((p) => p.id);
+    room.lobbyVotes = getAverCore().toggleLobbyVote(
+      room.lobbyVotes,
+      playerId,
+      room.players.map((p) => p.id),
+    );
     if (this.unanimousLobbyVote(room)) {
       await this.resetToLobby(room);
       return;
@@ -875,27 +880,26 @@ export class GameRoom extends DurableObject<Env> {
       }
       return;
     }
-    if (room.packVotes[playerId] === rawPackId && room.packVoteDeadline !== null) {
+    const outcome = getAverCore().applyPackVote(
+      room.packVotes,
+      playerId,
+      rawPackId,
+      room.players.map((p) => p.id),
+      room.packVoteDeadline !== null,
+    );
+    if (outcome.noop) {
       // The picker UI invites re-clicks of an already-nominated card; state is
       // provably unchanged, so skip the blob write and snapshot fan-out.
       return;
     }
-    room.packVotes[playerId] = rawPackId;
-    if (room.players.length <= 1) {
-      // Solo: a nomination is just a pre-selection. No window, no roll — the
-      // lone seat starts their own pick with the Start button. The countdown
-      // begins only when a second seat arrives (see join()).
-      await this.persist();
-      this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
-      return;
-    }
-    if (room.packVoteDeadline === null) {
+    room.packVotes = outcome.votes;
+    if (outcome.openDeadline) {
       room.packVoteDeadline = Date.now() + PACK_VOTE_WINDOW_MS;
       // The relay rolls at the deadline itself, so an all-backgrounded room
       // (throttled client timers) still resolves — nudges are just polish.
       await this.ctx.storage.setAlarm(room.packVoteDeadline);
     }
-    if (isUnanimous(new Set(Object.keys(room.packVotes)), room.players.map((p) => p.id))) {
+    if (outcome.rollNow) {
       await this.resolvePackChoice(room);
       return;
     }

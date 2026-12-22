@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "name": "coop-round-and-tint",
+  "description": "Deterministic shuffle, click adjudication hits/misses, 3-miss co-op hint trigger, heat tint tiers 0..3, accuracy basis points, carry-wheel shares & winner index.",
+  "cases": [
+    {
+      "name": "pingBanner returns deterministic health banner",
+      "fn": "pingBanner",
+      "args": ["georush-dev"],
+      "expect": "aver-wasm-gc:georush-dev"
+    },
+    {
+      "name": "seededShuffleStrings is deterministic for fixed seed",
+      "fn": "seededShuffleStrings",
+      "args": [["fr", "de", "es", "it"], 42],
+      "expect": ["it", "de", "es", "fr"]
+    },
+    {
+      "name": "adjudicateGuess records first miss",
+      "fn": "adjudicateGuess",
+      "args": [{
+        "featureId": "de",
+        "targetId": "fr",
+        "byPlayer": "p1",
+        "orderLen": 4,
+        "foundIds": [],
+        "adjudicatedMissKeys": [],
+        "mode": "coop",
+        "playerTargetMisses": 0,
+        "isPlayerLockedOut": false
+      }],
+      "expect": {
+        "emitVerdict": true,
+        "correct": false,
+        "alreadyFound": false,
+        "remaining": 4,
+        "lockoutMs": 0,
+        "nextPlayerMisses": 0,
+        "missKey": "p1:de"
+      }
+    },
+    {
+      "name": "adjudicateGuess suppresses duplicate miss",
+      "fn": "adjudicateGuess",
+      "args": [{
+        "featureId": "de",
+        "targetId": "fr",
+        "byPlayer": "p1",
+        "orderLen": 4,
+        "foundIds": [],
+        "adjudicatedMissKeys": ["p1:de"],
+        "mode": "coop",
+        "playerTargetMisses": 0,
+        "isPlayerLockedOut": false
+      }],
+      "expect": {
+        "emitVerdict": false,
+        "correct": false,
+        "alreadyFound": false,
+        "remaining": 4,
+        "lockoutMs": 0,
+        "nextPlayerMisses": 0,
+        "missKey": ""
+      }
+    },
+    {
+      "name": "adjudicateGuess confirms correct find",
+      "fn": "adjudicateGuess",
+      "args": [{
+        "featureId": "fr",
+        "targetId": "fr",
+        "byPlayer": "p1",
+        "orderLen": 4,
+        "foundIds": [],
+        "adjudicatedMissKeys": ["p1:de"],
+        "mode": "coop",
+        "playerTargetMisses": 0,
+        "isPlayerLockedOut": false
+      }],
+      "expect": {
+        "emitVerdict": true,
+        "correct": true,
+        "alreadyFound": false,
+        "remaining": 3,
+        "lockoutMs": 0,
+        "nextPlayerMisses": 0,
+        "missKey": ""
+      }
+    },
+    {
+      "name": "coop hint stays off at 2 misses",
+      "fn": "computeHintActive",
+      "args": ["coop", true, true, 2, 0],
+      "expect": false
+    },
+    {
+      "name": "coop hint activates at 3 misses",
+      "fn": "computeHintActive",
+      "args": ["coop", true, true, 3, 0],
+      "expect": true
+    },
+    {
+      "name": "heatTier 0..3 mapping",
+      "fn": "heatTier",
+      "args": [0],
+      "expect": 0
+    },
+    {
+      "name": "heatTier warm=1",
+      "fn": "heatTier",
+      "args": [1],
+      "expect": 1
+    },
+    {
+      "name": "heatTier warm=2",
+      "fn": "heatTier",
+      "args": [2],
+      "expect": 2
+    },
+    {
+      "name": "heatTier hard=3 capped",
+      "fn": "heatTier",
+      "args": [7],
+      "expect": 3
+    },
+    {
+      "name": "accuracyBps 3/4 is 7500",
+      "fn": "accuracyBps",
+      "args": [3, 1],
+      "expect": 7500
+    },
+    {
+      "name": "accuracyBps empty is 10000",
+      "fn": "accuracyBps",
+      "args": [0, 0],
+      "expect": 10000
+    },
+    {
+      "name": "formatClock pads MM:SS",
+      "fn": "formatClock",
+      "args": [65],
+      "expect": "01:05"
+    },
+    {
+      "name": "formatAccuracy empty is em-dash",
+      "fn": "formatAccuracy",
+      "args": [0, 0],
+      "expect": "—"
+    },
+    {
+      "name": "carry shares keep 900 bps floor before renormalizing",
+      "fn": "computeCarrySharesBps",
+      "args": [[10, 0]],
+      "expect": [9174, 826]
+    },
+    {
+      "name": "diffRegionPatches emits changed entry only",
+      "fn": "diffRegionPatches",
+      "args": [
+        [{ "featureId": "fr", "found": true, "heatTier": 0, "team": "", "isTarget": false, "showHint": false }],
+        [
+          { "featureId": "fr", "misses": 0, "team": "" },
+          { "featureId": "de", "misses": 3, "team": "" }
+        ],
+        null,
+        false
+      ],
+      "expect": [
+        { "featureId": "de", "found": true, "heatTier": 3, "team": "", "isTarget": false, "showHint": false }
+      ]
+    }
+  ]
+}

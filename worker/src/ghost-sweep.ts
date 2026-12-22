@@ -1,19 +1,16 @@
+import { getAverCore } from "../../aver-core/bridge/aver-bridge.mjs";
+
 /**
- * Pure decision core of the GameRoom alarm's ghost-seat sweep, kept out of
- * the DO so it can be unit-tested without a runtime. A "ghost" is a seat
- * whose socket vanished without a deliverable close frame; left alone it
- * holds the roster cap forever.
+ * Ghost-seat sweep decision core — delegated to GeoRush's certified Aver
+ * WASM-GC core (`Votes.planGhostSweep`). Eviction runs strictly before
+ * restamping so dead seats never postpone their own eviction.
  */
 export type SweepPlayer = { id: string; lastSeenAt?: number };
 
 export type GhostSweepPlan = {
   /** Seats to evict, in roster order. */
   ghosts: string[];
-  /**
-   * Fresh liveness stamps (playerId → timestamp) to apply. Throttled by the
-   * caller's stamp interval so extra alarms stay write-free; unstamped
-   * legacy seats are stamped so they age in instead of vanishing outright.
-   */
+  /** Fresh liveness stamps (playerId → timestamp) to apply. */
   stamps: Map<string, number>;
 };
 
@@ -24,22 +21,10 @@ export function planGhostSweep(
   graceMs: number,
   stampIntervalMs: number,
 ): GhostSweepPlan {
-  const ghosts: string[] = [];
+  const plan = getAverCore().planGhostSweep(players, liveIds, now, graceMs, stampIntervalMs);
   const stamps = new Map<string, number>();
-  for (const player of players) {
-    const lastSeen = player.lastSeenAt ?? now;
-    // Decided BEFORE any restamp: refreshing a dead seat's clock must never
-    // postpone its own eviction past the threshold.
-    if (!liveIds.has(player.id) && now - lastSeen > graceMs) {
-      ghosts.push(player.id);
-      continue;
-    }
-    if (
-      (liveIds.has(player.id) || player.lastSeenAt === undefined) &&
-      (player.lastSeenAt === undefined || now - player.lastSeenAt > stampIntervalMs)
-    ) {
-      stamps.set(player.id, now);
-    }
+  for (const id of plan.restampIds) {
+    stamps.set(id, now);
   }
-  return { ghosts, stamps };
+  return { ghosts: plan.ghosts, stamps };
 }

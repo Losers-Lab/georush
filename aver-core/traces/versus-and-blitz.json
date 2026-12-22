@@ -1,0 +1,104 @@
+{
+  "schemaVersion": 1,
+  "name": "versus-and-blitz",
+  "description": "Versus anti-farm (50 misses never hints), 12s stalemate hint trigger, escalating lockouts 1500->3000->5000 + forgery drop, and blitz +3000/+5000/-2000 deadline shifts.",
+  "cases": [
+    {
+      "name": "versus 50 misses cannot farm a hint before 12s",
+      "fn": "computeHintActive",
+      "args": ["versus", true, true, 50, 11999],
+      "expect": false
+    },
+    {
+      "name": "versus shared stalemate hint activates at 12000ms",
+      "fn": "computeHintActive",
+      "args": ["versus", true, true, 0, 12000],
+      "expect": true
+    },
+    {
+      "name": "versus stalemate countdown reports 7s at 5000ms elapsed",
+      "fn": "stalemateHintSeconds",
+      "args": ["versus", true, true, 5000],
+      "expect": 7
+    },
+    {
+      "name": "versus lockout escalates tier 1 = 1500ms",
+      "fn": "versusLockoutMs",
+      "args": [1],
+      "expect": 1500
+    },
+    {
+      "name": "versus lockout escalates tier 2 = 3000ms",
+      "fn": "versusLockoutMs",
+      "args": [2],
+      "expect": 3000
+    },
+    {
+      "name": "versus lockout caps at 5000ms",
+      "fn": "versusLockoutMs",
+      "args": [5],
+      "expect": 5000
+    },
+    {
+      "name": "relay drops forged lockout 99999",
+      "fn": "sanitizeLockoutMs",
+      "args": [99999],
+      "expect": null
+    },
+    {
+      "name": "relay keeps sane lockout 1500",
+      "fn": "sanitizeLockoutMs",
+      "args": [1500],
+      "expect": 1500
+    },
+    {
+      "name": "blitz first hit grants +3000ms",
+      "fn": "applyBlitzDeadline",
+      "args": [1000, 61000, 60, true, 0],
+      "expect": { "nextStreak": 1, "timeDeltaMs": 3000, "nextDeadlineMs": 64000 }
+    },
+    {
+      "name": "blitz combo hit grants +5000ms",
+      "fn": "applyBlitzDeadline",
+      "args": [1000, 64000, 60, true, 1],
+      "expect": { "nextStreak": 2, "timeDeltaMs": 5000, "nextDeadlineMs": 69000 }
+    },
+    {
+      "name": "blitz miss applies -2000ms and resets streak",
+      "fn": "applyBlitzDeadline",
+      "args": [1000, 69000, 60, false, 2],
+      "expect": { "nextStreak": 0, "timeDeltaMs": -2000, "nextDeadlineMs": 67000 }
+    },
+    {
+      "name": "hud view builds versus split and combo label",
+      "fn": "buildHudView",
+      "args": [{
+        "isBlitz": true,
+        "elapsedSec": 10,
+        "remainingSec": 8,
+        "foundCount": 4,
+        "totalCount": 10,
+        "correct": 4,
+        "misses": 1,
+        "streak": 5,
+        "lockoutRemainingMs": 1500,
+        "stalemateSec": 4,
+        "lobbyVoteCount": 1,
+        "playerCount": 2,
+        "redScore": 3,
+        "blueScore": 1
+      }],
+      "expect": {
+        "clockText": "00:08",
+        "accuracyText": "80%",
+        "foundText": "4 / 10",
+        "comboText": "🔥 x5 ON FIRE",
+        "menuLabel": "Menu 1/2",
+        "lockoutText": "❄️ Locked 1.5s",
+        "stalemateText": "⏳ Shared hint in 4s",
+        "redPct": 75,
+        "bluePct": 25
+      }
+    }
+  ]
+}

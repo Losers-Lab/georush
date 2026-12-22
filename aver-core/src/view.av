@@ -1,0 +1,219 @@
+module View
+    intent = "Pure Bucket-2 HUD, scoreboard formatting, and differential SVG region patch builder."
+    effects []
+    depends [Rules]
+    exposes [HudView, RegionTintEntry, RegionPatch, formatClock, formatAccuracy, buildHudView, diffRegionPatches]
+
+record HudView
+    clockText: String
+    accuracyText: String
+    foundText: String
+    comboText: String
+    menuLabel: String
+    lockoutText: String
+    stalemateText: String
+    redPct: Int
+    bluePct: Int
+
+record RegionTintEntry
+    featureId: String
+    misses: Int
+    team: String
+
+record RegionPatch
+    featureId: String
+    found: Bool
+    heatTier: Int
+    team: String
+    isTarget: Bool
+    showHint: Bool
+
+fn padTwo(n: Int) -> String
+    ? "Formats a non-negative integer with at least two digits."
+    match n < 10
+        true -> "0{n}"
+        false -> "{n}"
+
+verify padTwo
+    padTwo(0) => "00"
+    padTwo(5) => "05"
+    padTwo(12) => "12"
+
+fn formatClock(seconds: Int) -> String
+    ? "Formats seconds as zero-padded MM:SS (clamping negatives to 00:00)."
+    safe = Int.max(0, seconds)
+    mins = Int.div(safe, 60)
+    secs = Int.mod(safe, 60)
+    "{padTwo(mins)}:{padTwo(secs)}"
+
+verify formatClock
+    formatClock(0 - 5) => "00:00"
+    formatClock(0) => "00:00"
+    formatClock(9) => "00:09"
+    formatClock(65) => "01:05"
+    formatClock(600) => "10:00"
+
+verify formatClock law zeroAndPositiveClocksHaveColon
+    given secs: Int = [-5, 0, 9, 59, 60, 125, 600]
+    String.contains(formatClock(secs), ":") => true
+
+fn formatAccuracy(correct: Int, misses: Int) -> String
+    ? "Formats rounded accuracy as NN%, or em-dash when no attempts occurred."
+    match (Int.max(0, correct) + Int.max(0, misses)) <= 0
+        true -> "—"
+        false -> "{Rules.accuracyPercentInt(correct, misses)}%"
+
+verify formatAccuracy
+    formatAccuracy(0, 0) => "—"
+    formatAccuracy(3, 1) => "75%"
+    formatAccuracy(2, 1) => "67%"
+    formatAccuracy(0, 4) => "0%"
+
+fn formatCombo(streak: Int) -> String
+    ? "Formats combo chip text when streak >= 2, empty string otherwise."
+    match streak >= 2
+        false -> ""
+        true -> match streak >= 5
+            true -> "🔥 x{streak} ON FIRE"
+            false -> "🔥 x{streak}"
+
+verify formatCombo
+    formatCombo(0) => ""
+    formatCombo(1) => ""
+    formatCombo(2) => "🔥 x2"
+    formatCombo(5) => "🔥 x5 ON FIRE"
+
+fn formatLockout(lockoutRemainingMs: Int) -> String
+    ? "Formats penalty-box remaining time to tenths of a second."
+    match lockoutRemainingMs <= 0
+        true -> ""
+        false -> formatTenths(Int.div(lockoutRemainingMs + 50, 100))
+
+verify formatLockout
+    formatLockout(0) => ""
+    formatLockout(1500) => "❄️ Locked 1.5s"
+    formatLockout(420) => "❄️ Locked 0.4s"
+
+fn formatTenths(tenths: Int) -> String
+    ? "Formats integer tenths of a second as X.Ys lockout badge."
+    whole = Int.div(tenths, 10)
+    frac = Int.mod(tenths, 10)
+    "❄️ Locked {whole}.{frac}s"
+
+verify formatTenths
+    formatTenths(15) => "❄️ Locked 1.5s"
+    formatTenths(0) => "❄️ Locked 0.0s"
+
+fn formatStalemate(stalemateSec: Int) -> String
+    ? "Formats shared Versus stalemate countdown chip text."
+    match stalemateSec <= 0
+        true -> ""
+        false -> "⏳ Shared hint in {stalemateSec}s"
+
+verify formatStalemate
+    formatStalemate(0) => ""
+    formatStalemate(7) => "⏳ Shared hint in 7s"
+
+fn formatMenuLabel(lobbyVoteCount: Int, playerCount: Int) -> String
+    ? "Formats Menu button label with active vote tally when votes > 0."
+    match lobbyVoteCount > 0
+        true -> "Menu {lobbyVoteCount}/{playerCount}"
+        false -> "Menu"
+
+verify formatMenuLabel
+    formatMenuLabel(0, 3) => "Menu"
+    formatMenuLabel(1, 3) => "Menu 1/3"
+
+fn buildHudView(isBlitz: Bool, elapsedSec: Int, remainingSec: Int, foundCount: Int, totalCount: Int, correct: Int, misses: Int, streak: Int, lockoutRemainingMs: Int, stalemateSec: Int, lobbyVoteCount: Int, playerCount: Int, redScore: Int, blueScore: Int) -> HudView
+    ? "Derives the complete pure Bucket-2 HUD view model from room metrics."
+    clockSeconds = match isBlitz
+        true -> remainingSec
+        false -> elapsedSec
+    safeRed = Int.max(0, redScore)
+    safeBlue = Int.max(0, blueScore)
+    totalScore = safeRed + safeBlue
+    redPct = match totalScore == 0
+        true -> 50
+        false -> Result.withDefault(Int.div(safeRed * 100, totalScore), 50)
+    bluePct = match totalScore == 0
+        true -> 50
+        false -> 100 - redPct
+    HudView(clockText = formatClock(clockSeconds), accuracyText = formatAccuracy(correct, misses), foundText = "{foundCount} / {totalCount}", comboText = formatCombo(streak), menuLabel = formatMenuLabel(lobbyVoteCount, playerCount), lockoutText = formatLockout(lockoutRemainingMs), stalemateText = formatStalemate(stalemateSec), redPct = redPct, bluePct = bluePct)
+
+verify buildHudView
+    buildHudView(false, 65, 0, 2, 10, 2, 1, 2, 0, 0, 1, 3, 0, 0).clockText => "01:05"
+    buildHudView(true, 10, 8, 2, 10, 2, 0, 5, 1500, 4, 0, 2, 3, 1).comboText => "🔥 x5 ON FIRE"
+    buildHudView(false, 10, 0, 0, 10, 0, 0, 0, 0, 0, 0, 2, 0, 0).redPct => 50
+
+verify buildHudView law versusSplitSumsAtMostHundred
+    given redScore: Int = 0..4
+    given blueScore: Int = 0..4
+    hud = buildHudView(false, 42, 0, redScore + blueScore, 10, redScore + blueScore, 1, 0, 0, 0, 0, 2, redScore, blueScore)
+    Bool.and(hud.redPct >= 0, hud.redPct + hud.bluePct <= 100) holds
+
+fn findPatch(patches: List<RegionPatch>, id: String) -> Option<RegionPatch>
+    ? "Looks up the prior RegionPatch for feature id."
+    match patches
+        [] -> Option.None
+        [head, ..tail] -> match head.featureId == id
+            true -> Option.Some(head)
+            false -> findPatch(tail, id)
+
+verify findPatch
+    findPatch([], "f1") => Option.None
+    findPatch([RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)], "f1") => Option.Some(RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false))
+
+fn samePatch(a: RegionPatch, b: RegionPatch) -> Bool
+    ? "Explicit field-by-field equality for RegionPatch."
+    Bool.and(Bool.and(a.featureId == b.featureId, a.found == b.found), Bool.and(Bool.and(a.heatTier == b.heatTier, a.team == b.team), Bool.and(a.isTarget == b.isTarget, a.showHint == b.showHint)))
+
+verify samePatch
+    samePatch(RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false), RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)) => true
+    samePatch(RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false), RegionPatch(featureId = "f1", found = true, heatTier = 1, team = "", isTarget = false, showHint = false)) => false
+
+fn patchChanged(prev: List<RegionPatch>, next: RegionPatch) -> Bool
+    ? "True when next differs from the previously applied patch for the same featureId."
+    match findPatch(prev, next.featureId)
+        Option.None -> true
+        Option.Some(old) -> Bool.not(samePatch(old, next))
+
+verify patchChanged
+    patchChanged([], RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)) => true
+    patchChanged([RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)], RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)) => false
+    patchChanged([RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)], RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "", isTarget = false, showHint = false)) => true
+
+fn buildCandidatePatch(entry: RegionTintEntry, targetId: Option<String>, hintActive: Bool) -> RegionPatch
+    ? "Constructs the current RegionPatch for a single RegionTintEntry."
+    isTgt = targetId == Option.Some(entry.featureId)
+    RegionPatch(featureId = entry.featureId, found = true, heatTier = Rules.heatTier(entry.misses), team = entry.team, isTarget = isTgt, showHint = Bool.and(isTgt, hintActive))
+
+verify buildCandidatePatch
+    buildCandidatePatch(RegionTintEntry(featureId = "f1", misses = 2, team = "red"), Option.Some("f1"), true) => RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "red", isTarget = true, showHint = true)
+
+fn appendIfChanged(prev: List<RegionPatch>, candidate: RegionPatch, acc: List<RegionPatch>) -> List<RegionPatch>
+    ? "Prepends candidate onto acc only when it differs from prev."
+    match patchChanged(prev, candidate)
+        true -> List.prepend(candidate, acc)
+        false -> acc
+
+verify appendIfChanged
+    appendIfChanged([], RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "red", isTarget = true, showHint = true), []) => [RegionPatch(featureId = "f1", found = true, heatTier = 2, team = "red", isTarget = true, showHint = true)]
+
+fn diffLoop(prev: List<RegionPatch>, entries: List<RegionTintEntry>, targetId: Option<String>, hintActive: Bool, acc: List<RegionPatch>) -> List<RegionPatch>
+    ? "Self-tail-recursively builds differential RegionPatch updates for changed regions only."
+    match entries
+        [] -> List.reverse(acc)
+        [entry, ..tail] -> diffLoop(prev, tail, targetId, hintActive, appendIfChanged(prev, buildCandidatePatch(entry, targetId, hintActive), acc))
+
+verify diffLoop
+    diffLoop([], [], Option.None, false, []) => []
+    List.len(diffLoop([], [RegionTintEntry(featureId = "f1", misses = 2, team = "red")], Option.Some("f1"), true, [])) => 1
+
+fn diffRegionPatches(prevPatches: List<RegionPatch>, currentEntries: List<RegionTintEntry>, targetId: Option<String>, hintActive: Bool) -> List<RegionPatch>
+    ? "Returns only RegionPatch entries that changed since prevPatches."
+    diffLoop(prevPatches, currentEntries, targetId, hintActive, [])
+
+verify diffRegionPatches
+    diffRegionPatches([], [RegionTintEntry(featureId = "f1", misses = 0, team = "")], Option.None, false) => [RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)]
+    diffRegionPatches([RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)], [RegionTintEntry(featureId = "f1", misses = 0, team = "")], Option.None, false) => []
+    diffRegionPatches([RegionPatch(featureId = "f1", found = true, heatTier = 0, team = "", isTarget = false, showHint = false)], [RegionTintEntry(featureId = "f1", misses = 3, team = "")], Option.None, false) => [RegionPatch(featureId = "f1", found = true, heatTier = 3, team = "", isTarget = false, showHint = false)]
