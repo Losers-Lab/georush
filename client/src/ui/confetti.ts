@@ -2,6 +2,8 @@
 // victory panel. Self-cleaning — the canvas removes itself when done — and
 // it simply doesn't launch for reduced-motion users.
 const COLORS = ["#5865f2", "#98a7f8", "#248046", "#6ee7a0", "#8f7d2c", "#ffffff"];
+export const RED_CONFETTI = ["#dc2626", "#ef4444", "#fca5a5", "#ffffff", "#7f1d1d"];
+export const BLUE_CONFETTI = ["#2563eb", "#60a5fa", "#93c5fd", "#ffffff", "#1e3a8a"];
 
 type Piece = {
   x: number;
@@ -16,7 +18,7 @@ type Piece = {
   round: boolean;
 };
 
-export function launchConfetti(durationMs = 3200): void {
+export function launchConfetti(durationMs = 3200, palette: readonly string[] = COLORS): void {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
     return;
   }
@@ -40,7 +42,7 @@ export function launchConfetti(durationMs = 3200): void {
     vx: (Math.random() - 0.5) * 1.2 * dpr,
     rot: Math.random() * Math.PI,
     vr: (Math.random() - 0.5) * 0.2,
-    color: COLORS[Math.floor(Math.random() * COLORS.length)],
+    color: palette[Math.floor(Math.random() * palette.length)],
     round: Math.random() < 0.3,
   }));
 

@@ -136,8 +136,8 @@ export class MapView {
     this.cursorHandler = handler;
   }
 
-  updatePeerCursor(playerId: string, name: string, avatarUrl: string | null, x: number, y: number): void {
-    this.peerLayer.upsert(playerId, name, avatarUrl, x, y);
+  updatePeerCursor(playerId: string, name: string, avatarUrl: string | null, x: number, y: number, team?: string | null): void {
+    this.peerLayer.upsert(playerId, name, avatarUrl, x, y, team);
   }
 
   dropPeerCursor(playerId: string): void {
@@ -292,23 +292,37 @@ export class MapView {
     missesByRegion: Record<string, number> = {},
     foundBy: Record<string, string> = {},
     players: ReadonlyMap<string, { name: string; avatar: string | null }> = new Map(),
+    mode: string = "coop",
+    teams: Record<string, string> = {},
   ): void {
+    const versus = mode === "versus";
     const next = new Set(ids);
     for (const [id, parts] of this.regions) {
       const isFound = next.has(id);
       if (isFound !== this.foundIds.has(id)) {
         parts.path.classList.toggle("found", isFound);
       }
-      const tier = heatTier(missesByRegion[id] ?? 0);
-      for (const cls of ["heat-clean", "heat-warm", "heat-hard"]) {
-        parts.path.classList.toggle(cls, isFound && cls === tier);
+      if (versus) {
+        const team = teams[foundBy[id] ?? ""];
+        parts.path.classList.toggle("team-red", isFound && team === "red");
+        parts.path.classList.toggle("team-blue", isFound && team === "blue");
+        for (const cls of ["heat-clean", "heat-warm", "heat-hard"]) {
+          parts.path.classList.toggle(cls, false);
+        }
+      } else {
+        parts.path.classList.toggle("team-red", false);
+        parts.path.classList.toggle("team-blue", false);
+        const tier = heatTier(missesByRegion[id] ?? 0);
+        for (const cls of ["heat-clean", "heat-warm", "heat-hard"]) {
+          parts.path.classList.toggle(cls, isFound && cls === tier);
+        }
       }
     }
     for (const [id, helper] of this.helpers) {
       helper.group.classList.toggle("found", next.has(id));
     }
     this.foundIds = next;
-    this.renderBadges(foundBy, players);
+    this.renderBadges(foundBy, players, versus ? teams : undefined);
     this.syncHint();
   }
 
@@ -321,6 +335,7 @@ export class MapView {
   private renderBadges(
     foundBy: Record<string, string>,
     players: ReadonlyMap<string, { name: string; avatar: string | null }>,
+    teams?: Record<string, string>,
   ): void {
     const layer = this.badgeLayer;
     if (!layer) {
@@ -333,7 +348,8 @@ export class MapView {
     const signature = [...this.foundIds]
       .map((id) => {
         const player = foundBy[id] ? players.get(foundBy[id]) : undefined;
-        return player ? `${id}:${player.name}:${player.avatar ?? ""}` : "";
+        const team = teams?.[foundBy[id] ?? ""] ?? "";
+        return player ? `${id}:${player.name}:${player.avatar ?? ""}:${team}` : "";
       })
       .filter(Boolean)
       .sort()
@@ -391,6 +407,8 @@ export class MapView {
       } else {
         const dot = createElement<SVGCircleElement>("circle");
         dot.classList.add("badge-dot");
+        const bteam = teams?.[foundBy[id] ?? ""];
+        if (bteam === "red" || bteam === "blue") dot.classList.add(bteam === "red" ? "team-red" : "team-blue");
         dot.setAttribute("cx", String(center[0]));
         dot.setAttribute("cy", String(center[1]));
         dot.setAttribute("r", String(size / 2));

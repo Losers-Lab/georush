@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && cp public/*.html dist/",
+    "build": "tsc --noEmit && vite build && node --input-type=module -e \"for (const f of ['privacy.html','terms.html']) (await import('node:fs/promises')).copyFile('public/' + f, 'dist/' + f)\"",
     "watch": "vite build --watch",
     "typecheck": "tsc --noEmit"
   },

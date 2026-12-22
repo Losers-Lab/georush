@@ -11,8 +11,9 @@ import { el, type Screen } from "./ui/dom";
 import { sfx } from "./audio/sfx";
 import { createDiscordInviteLink, createGithubLink, setExternalLinkOpener } from "./ui/linkButtons";
 import { createLobbyScreen } from "./ui/lobbyScreen";
-import { createPlayScreen } from "./ui/playScreen";
+import { createPlayScreen, type PlayScreen } from "./ui/playScreen";
 import { createVictoryScreen } from "./ui/victoryScreen";
+import { DEFAULT_ROUND_CONFIG } from "../../shared/roundConfig.ts";
 
 const CLIENT_ID = import.meta.env.VITE_DISCORD_CLIENT_ID as string | undefined;
 const NAME_STORAGE_KEY = "georush:name";
@@ -379,10 +380,24 @@ async function boot(): Promise<void> {
         streak: 0,
         bestStreak: 0,
         hintActive: false,
+        lockoutRemainingMs: 0,
+        raceProgress: null,
+        lastRaceEvent: null,
+        winnerTeam: null,
+        skipCooldownMs: 0,
+        canSkip: false,
         ticker: [],
         win: null,
         scoreboard: [],
         notice: null,
+        config: { ...DEFAULT_ROUND_CONFIG },
+        teams: {},
+        yourTeam: null,
+        teamScores: { red: 0, blue: 0 },
+        deadlineAt: null,
+        remainingSeconds: null,
+        endReason: null,
+        foundCountAtEnd: null,
       }
     );
   }
@@ -394,20 +409,46 @@ async function boot(): Promise<void> {
     }
     try {
       const loaded = await store.load(packId);
-      client.startGame(loaded.pack, lastState?.hintsEnabled ?? true);
+      const cfg = lastState?.config;
+      if (cfg) {
+        client.startGame(loaded.pack, { mode: cfg.mode, timer: cfg.timer, timeLimitSec: cfg.timeLimitSec, hints: lastState?.hintsEnabled ?? cfg.hints });
+      } else {
+        client.startGame(loaded.pack, lastState?.hintsEnabled ?? true);
+      }
     } catch {
       // Swallowed here so the victory button's finally-driven re-enable isn't
       // followed by an unhandled rejection; a fresh click retries.
     }
   }
 
-  const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean }): void => {
+  const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean; timeDeltaMs?: number }): void => {
+    if (
+      lastState?.config.timer === "blitz" &&
+      lastState?.config.mode !== "versus" &&
+      meta?.timeDeltaMs !== undefined &&
+      meta.timeDeltaMs !== 0
+    ) {
+      const scr = currentScreen as PlayScreen | null;
+      (scr as { showTimeDelta?: (d: number) => void } | null)?.showTimeDelta?.(meta.timeDeltaMs);
+    }
     if (outcome.correct) {
       mapView.flashCorrect(outcome.featureId);
       sfx.correct(meta?.streak ?? 1);
     } else {
+      const st = lastState;
+      const enemyMiss =
+        st !== null &&
+        st.config.mode === "versus" &&
+        outcome.byPlayer !== st.you &&
+        st.yourTeam !== null &&
+        st.teams[outcome.byPlayer] !== undefined &&
+        st.teams[outcome.byPlayer] !== st.yourTeam;
       mapView.flashMiss(outcome.featureId);
-      if ((meta?.brokenStreak ?? 0) >= 2) {
+      if (enemyMiss) {
+        // An opponent fumbled: neutral ack only, never the harsh combo-break
+        // buzz and shake as if we had missed it ourselves.
+        sfx.miss();
+      } else if ((meta?.brokenStreak ?? 0) >= 2) {
         sfx.comboBreak();
         if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
           mapHolder.classList.remove("stage-shake");
@@ -433,10 +474,11 @@ async function boot(): Promise<void> {
     const playersById = new Map(
       state.players.map((player) => [player.id, { name: player.name, avatar: player.avatar }]),
     );
-    mapView.setFound(state.foundIds, state.missesByRegion, state.foundBy, playersById);
+    mapView.setFound(state.foundIds, state.missesByRegion, state.foundBy, playersById, state.config.mode, state.teams);
     mapView.setTarget(state.target);
     mapView.setHint(state.hintActive);
     mapView.setInteractive(state.phase === "playing");
+    mapHolder.classList.toggle("locked", state.phase === "playing" && state.lockoutRemainingMs > 0);
     const nextIds = new Set(state.players.map((player) => player.id));
     for (const playerId of prevPlayerIds) {
       if (!nextIds.has(playerId)) {
@@ -526,7 +568,7 @@ async function boot(): Promise<void> {
       onPeerCursor: (playerId, x, y) => {
         const player = lastState?.players.find((candidate) => candidate.id === playerId);
         if (player) {
-          mapView.updatePeerCursor(playerId, player.name, player.avatar, x, y);
+          mapView.updatePeerCursor(playerId, player.name, player.avatar, x, y, (lastState?.teams as Record<string, string> | undefined)?.[playerId] ?? (player as { team?: string | null }).team ?? null);
         }
       },
     },
@@ -615,6 +657,19 @@ async function boot(): Promise<void> {
   let modeChoiceGithub: HTMLAnchorElement | null = null;
 
   mapView.onGuess((featureId, point) => {
+    if (client.isLockedOut()) {
+      // Penalty box: the click was swallowed by our own lockout, so no
+      // verdict is coming. Subtle nudge instead of the red miss flash —
+      // the region is not actually wrong.
+      revealRegionName(featureId, point);
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        mapHolder.classList.remove("locked-deny");
+        void mapHolder.offsetWidth;
+        mapHolder.classList.add("locked-deny");
+        setTimeout(() => mapHolder.classList.remove("locked-deny"), 320);
+      }
+      return;
+    }
     mapView.pressFeedback(featureId);
     revealRegionName(featureId, point);
     if (!client.guess(featureId)) {

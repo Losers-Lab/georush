@@ -79,13 +79,16 @@ async function main() {
   const { chromium } = require("playwright-core");
 
   console.log("building client…");
-  await execFile("npm", ["--prefix", path.join(ROOT, "client"), "run", "build"]);
+  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  await execFile(npmBin, ["--prefix", path.join(ROOT, "client"), "run", "build"], {
+    shell: process.platform === "win32",
+  });
   // Spawn vite's bin directly: an `npx` wrapper would swallow kill() and
   // orphan the server past this script's exit.
   const server = spawn(
     path.join(ROOT, "client", "node_modules", ".bin", "vite"),
     ["preview", "--port", String(PORT), "--strictPort"],
-    { cwd: path.join(ROOT, "client"), stdio: "ignore" },
+    { cwd: path.join(ROOT, "client"), stdio: "ignore", shell: process.platform === "win32" },
   );
   try {
     await waitForServer(BASE);

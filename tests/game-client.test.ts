@@ -75,6 +75,7 @@ test("verdicts score finds, misses, and the finder map", () => {
     isYou: true,
     correct: 1,
     misses: 1,
+    team: null,
   });
   h.client.dispose();
 });
@@ -361,5 +362,317 @@ test("combo streak lifecycle increments, breaks, and resets per round", () => {
   });
   assert.equal(states.at(-1)!.streak, 0);
   assert.equal(states.at(-1)!.bestStreak, 0);
+  client.dispose();
+});
+
+test("versus config, teams, and scores hydrate from snapshots", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({
+    t: "snapshot",
+    snapshot: {
+      ...baseSnapshot,
+      phase: "playing",
+      orderIndex: 0,
+      target: "f1",
+      startedAt: 500,
+      config: { mode: "versus", timer: "stopwatch", hints: true },
+      teams: { p1: "red" },
+    },
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.config.mode, "versus");
+  assert.equal(last.yourTeam, "red");
+  h.client.dispose();
+});
+
+test("versus streak breaks on enemy steal and enemy misses do not block", () => {
+  const h = harness("Tester");
+  h.send({
+    t: "welcome",
+    you: "p1",
+    snapshot: {
+      ...baseSnapshot,
+      players: [{ id: "p1", name: "A" }, { id: "p2", name: "B" }],
+      phase: "playing",
+      order: ["f1", "f2", "f3"],
+      orderIndex: 0,
+      target: "f1",
+      startedAt: 500,
+      config: { mode: "versus", timer: "stopwatch", hints: true },
+      teams: { p1: "red", p2: "blue" },
+    },
+  });
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(h.states.at(-1)!.streak, 1);
+  // Enemy steal breaks your streak.
+  h.send({ t: "snapshot", snapshot: {
+    ...baseSnapshot,
+    players: [{ id: "p1", name: "A" }, { id: "p2", name: "B" }],
+    phase: "playing", order: ["f1", "f2", "f3"], orderIndex: 1, target: "f2", startedAt: 500,
+    found: ["f1"], foundBy: { f1: "p1" },
+    config: { mode: "versus", timer: "stopwatch", hints: true },
+    teams: { p1: "red", p2: "blue" },
+  }});
+  h.send({ t: "verdict", outcome: { featureId: "f2", byPlayer: "p2", correct: true, remaining: 1 } });
+  const last = h.states.at(-1)!;
+  assert.equal(last.streak, 0);
+  assert.deepEqual(last.teamScores, { red: 1, blue: 1 });
+  h.client.dispose();
+});
+
+test("blitz deadline updates on verdict deltas and timeout wins", () => {
+  const h = harness("Tester");
+  const now = Date.now();
+  h.send({
+    t: "welcome",
+    you: "p1",
+    snapshot: {
+      ...baseSnapshot,
+      phase: "playing",
+      orderIndex: 0,
+      target: "f1",
+      startedAt: now,
+      serverNow: now,
+      config: { mode: "coop", timer: "blitz", timeLimitSec: 60, hints: true },
+      deadlineAt: now + 60000,
+    },
+  });
+  let last = h.states.at(-1)!;
+  assert.ok((last.remainingSeconds ?? 0) <= 60 && (last.remainingSeconds ?? 0) > 50);
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2, deadlineAt: now + 63000, timeDeltaMs: 3000 } });
+  last = h.states.at(-1)!;
+  assert.equal(last.deadlineAt, now + 63000);
+  h.send({ t: "win", seconds: 30, guesses: 5, reason: "timeout", foundCount: 1 });
+  last = h.states.at(-1)!;
+  assert.equal(last.phase, "victory");
+  assert.equal(last.endReason, "timeout");
+  assert.equal(last.foundCountAtEnd, 1);
+  h.client.dispose();
+});
+
+const versusBase = {
+  ...baseSnapshot,
+  players: [
+    { id: "p1", name: "Red" },
+    { id: "p2", name: "Blue" },
+  ],
+  config: { mode: "versus" as const, timer: "stopwatch" as const, hints: true },
+  teams: { p1: "red" as const, p2: "blue" as const },
+};
+
+const versusPlaying = {
+  ...versusBase,
+  phase: "playing" as const,
+  orderIndex: 0,
+  target: "f1",
+  startedAt: 500,
+};
+
+test("versus misses never trigger the hint, however many pile up", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  for (let i = 0; i < 5; i++) {
+    h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3 } });
+  }
+  const last = h.states.at(-1)!;
+  assert.equal(last.misses, 5);
+  assert.equal(last.hintActive, false);
+  h.client.dispose();
+});
+
+test("versus never grants a hint, however long the target stands", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -60_000 } });
+  for (let i = 0; i < 5; i++) {
+    h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3 } });
+  }
+  const last = h.states.at(-1)!;
+  assert.equal(last.hintActive, false);
+  assert.equal(last.misses, 5);
+  h.client.dispose();
+});
+
+test("race-pulse updates opponent telemetry without touching our board", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  const before = h.states.at(-1)!;
+  h.send({
+    t: "race-pulse",
+    progress: {
+      red: { foundCount: 1, total: 7, streak: 1, misses: 0, skips: 0, lastMissAt: null },
+      blue: { foundCount: 3, total: 7, streak: 4, misses: 2, skips: 1, lastMissAt: 123 },
+      sameTarget: false,
+    },
+    event: { team: "blue", kind: "miss", streak: 0 },
+  });
+  const last = h.states.at(-1)!;
+  assert.deepEqual(last.foundIds, before.foundIds);
+  assert.equal(last.target, before.target);
+  assert.equal(last.streak, before.streak);
+  assert.equal(last.raceProgress?.blue.foundCount, 3);
+  assert.equal(last.raceProgress?.blue.streak, 4);
+  // Team scores mirror the relay's race, not our local board.
+  assert.deepEqual(last.teamScores, { red: 1, blue: 3 });
+  assert.equal(last.lastRaceEvent?.kind, "miss");
+  assert.equal(last.lastRaceEvent?.team, "blue");
+  h.client.dispose();
+});
+
+test("skipped moves our target, resets the streak, and starts the cooldown", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(h.states.at(-1)!.streak, 1);
+  h.send({
+    t: "skipped",
+    byPlayer: "p1",
+    featureId: "f2",
+    nextTarget: "f3",
+    skipAvailableAt: Date.now() + 1500,
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.target, "f3");
+  assert.equal(last.streak, 0);
+  assert.ok(last.skipCooldownMs > 0);
+  assert.equal(last.canSkip, false);
+  assert.equal(last.ticker[0]?.skipped, true);
+  h.client.dispose();
+});
+
+test("canSkip needs a remaining target and no penalty box", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  assert.equal(h.states.at(-1)!.canSkip, true);
+  // Locked out: a player cannot skip their way out of the penalty box.
+  h.send({
+    t: "verdict",
+    outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 1500 },
+  });
+  assert.equal(h.states.at(-1)!.canSkip, false);
+  h.client.dispose();
+});
+
+test("versus win carries winnerTeam and race progress into state", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  const progress = {
+    red: { foundCount: 7, total: 7, streak: 2, misses: 3, skips: 0, lastMissAt: null },
+    blue: { foundCount: 4, total: 7, streak: 0, misses: 5, skips: 1, lastMissAt: 5 },
+    sameTarget: false,
+  };
+  h.send({
+    t: "win",
+    seconds: 61,
+    guesses: 12,
+    reason: "cleared",
+    winnerTeam: "red",
+    raceProgress: progress,
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.phase, "victory");
+  assert.equal(last.winnerTeam, "red");
+  assert.equal(last.raceProgress?.red.foundCount, 7);
+  assert.equal(last.endReason, "cleared");
+  h.client.dispose();
+});
+
+test("versus lockout blocks only the locked seat until the target advances", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  // A miss verdict naming us starts our penalty box.
+  h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 1500 } });
+  const locked = h.states.at(-1)!;
+  assert.ok(locked.lockoutRemainingMs > 0 && locked.lockoutRemainingMs <= 1500);
+  assert.equal(h.client.guess("f8"), false);
+  assert.equal(h.client.isLockedOut(), true);
+  h.client.dispose();
+
+  // A lockout naming any other seat never touches us.
+  const h2 = harness("Tester");
+  h2.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h2.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h2.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p2", correct: false, remaining: 3, lockoutMs: 5000 } });
+  assert.equal(h2.states.at(-1)!.lockoutRemainingMs, 0);
+  assert.equal(h2.client.guess("f8"), true);
+  h2.client.dispose();
+
+  // Advancing the target clears the box immediately — no waiting it out.
+  const h3 = harness("Tester");
+  h3.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h3.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h3.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 5000 } });
+  assert.equal(h3.client.guess("f8"), false);
+  h3.send({ t: "snapshot", snapshot: { ...versusPlaying, orderIndex: 1, target: "f2" } });
+  assert.equal(h3.states.at(-1)!.lockoutRemainingMs, 0);
+  assert.equal(h3.client.guess("f8"), true);
+  h3.client.dispose();
+});
+
+test("versus guesses are relay-adjudicated, so the host client stays silent", () => {
+  const outbox: { t: string }[] = [];
+  const client = new GameClient(
+    {
+      onState: () => undefined,
+      onVerdict: () => undefined,
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  try {
+    client.connect({
+      kind: "local",
+      send: (message: { t: string }) => {
+        outbox.push(message);
+      },
+      close: () => undefined,
+    });
+    client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+    client.onMessage({ t: "snapshot", snapshot: { ...versusPlaying } });
+    outbox.length = 0;
+    // The relay adjudicates split-race guesses; even a host must not rule them.
+    client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f9" });
+    client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f8" });
+    assert.equal(outbox.filter((m) => m.t === "verdict").length, 0);
+  } finally {
+    client.dispose();
+  }
+});
+
+test("enemy miss in versus leaves our streak and combo audio intact", () => {
+  const states: GameState[] = [];
+  const metas: { streak: number; brokenStreak: number; fast: boolean }[] = [];
+  const client = new GameClient(
+    {
+      onState: (state) => states.push(state),
+      onVerdict: (_outcome, meta) => metas.push(meta),
+      onLinkLost: () => undefined,
+      onPeerCursor: () => undefined,
+    },
+    "Tester",
+    null,
+  );
+  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  client.onMessage({ t: "snapshot", snapshot: { ...versusPlaying } });
+  client.onMessage({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(states.at(-1)!.streak, 1);
+  client.onMessage({
+    t: "snapshot",
+    snapshot: { ...versusPlaying, orderIndex: 1, target: "f2", found: ["f1"], foundBy: { f1: "p1" } },
+  });
+  client.onMessage({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p2", correct: false, remaining: 2 } });
+  assert.equal(states.at(-1)!.streak, 1);
+  assert.equal(metas.at(-1)!.streak, 1);
+  assert.equal(metas.at(-1)!.brokenStreak, 0);
   client.dispose();
 });

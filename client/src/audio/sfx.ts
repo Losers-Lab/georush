@@ -97,4 +97,35 @@ export const sfx = {
     blip(659, 0.12, 0.14, 0.07);
     blip(784, 0.24, 0.24, 0.08);
   },
+  heartbeat(secondsLeft: number): void {
+    const tight = secondsLeft <= 5;
+    blip(95, 0, 0.1, 0.045);
+    blip(78, tight ? 0.09 : 0.11, 0.11, 0.045);
+  },
+  timesUp(): void {
+    blip(260, 0, 0.16, 0.07);
+    blip(195, 0.12, 0.2, 0.07);
+    blip(130, 0.26, 0.38, 0.08);
+  },
+  /** Versus skip: a crisp neutral shuffle, never a reward chime. */
+  skip(): void {
+    blip(390, 0, 0.07, 0.03);
+    blip(310, 0.05, 0.07, 0.03);
+  },
+  /** Lead change: bright when you take it, tense when you lose it. */
+  leadChange(gained: boolean): void {
+    if (gained) {
+      blip(587, 0, 0.08, 0.045);
+      blip(784, 0.07, 0.12, 0.045);
+    } else {
+      blip(330, 0, 0.09, 0.04);
+      blip(277, 0.09, 0.12, 0.04);
+    }
+  },
+  /** Opponent enters the home stretch: one urgent, short alarm sting. */
+  finalStretch(): void {
+    blip(784, 0, 0.09, 0.05);
+    blip(988, 0.09, 0.09, 0.05);
+    blip(1175, 0.18, 0.14, 0.05);
+  },
 };

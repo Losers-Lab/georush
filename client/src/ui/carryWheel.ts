@@ -51,7 +51,7 @@ function slicePath(start: number, end: number): string {
   return `M ${CENTER} ${CENTER} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${RADIUS} ${RADIUS} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
 }
 
-export function createCarryWheel(): Wheel {
+export function createCarryWheel(teamFilter?: import("../../../shared/roundConfig").TeamId | null, teamLabel?: string): Wheel {
   const holder = document.createElement("div");
   holder.className = "carry-wheel hidden";
 
@@ -199,7 +199,7 @@ export function createCarryWheel(): Wheel {
         return;
       }
       spinning = false;
-      result.textContent = `👑 ${winner.name} carried the team!`;
+      result.textContent = teamLabel ? `👑 ${winner.name} carried ${teamLabel}!` : `👑 ${winner.name} carried the team!`;
       result.classList.add("visible");
     };
     raf = requestAnimationFrame(tick);
@@ -208,19 +208,20 @@ export function createCarryWheel(): Wheel {
   return {
     element: holder,
     update(state: GameState): void {
-      const multi = state.players.length > 1;
+      const rows = teamFilter ? state.scoreboard.filter((r) => r.team === teamFilter) : state.scoreboard;
+      const multi = rows.length > 1;
       holder.classList.toggle("hidden", !multi);
       // One moment, frozen: after the spin the wheel ignores roster churn so
       // somebody leaving can never re-roll the crown.
       if (!multi || spun) {
         return;
       }
-      const next = state.scoreboard.map((row) => `${row.id}:${row.correct}`).join("|");
+      const next = rows.map((row) => `${row.id}:${row.correct}`).join("|");
       if (next === signature) {
         return;
       }
       signature = next;
-      buildSlices(state.scoreboard);
+      buildSlices(rows);
       // Snapshot-backed seed first: it survives a refresh mid-victory, where
       // the one-shot win broadcast was never seen.
       winSeed = state.wheelSeed ?? state.win?.wheelSeed ?? null;
