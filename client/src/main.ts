@@ -381,7 +381,11 @@ async function boot(): Promise<void> {
         bestStreak: 0,
         hintActive: false,
         lockoutRemainingMs: 0,
-        stalemateHintInSeconds: null,
+        raceProgress: null,
+        lastRaceEvent: null,
+        winnerTeam: null,
+        skipCooldownMs: 0,
+        canSkip: false,
         ticker: [],
         win: null,
         scoreboard: [],
@@ -418,7 +422,12 @@ async function boot(): Promise<void> {
   }
 
   const onVerdict = (outcome: GuessOutcome, meta?: { streak: number; brokenStreak: number; fast: boolean; timeDeltaMs?: number }): void => {
-    if (lastState?.config.timer === "blitz" && meta?.timeDeltaMs !== undefined && meta.timeDeltaMs !== 0) {
+    if (
+      lastState?.config.timer === "blitz" &&
+      lastState?.config.mode !== "versus" &&
+      meta?.timeDeltaMs !== undefined &&
+      meta.timeDeltaMs !== 0
+    ) {
       const scr = currentScreen as PlayScreen | null;
       (scr as { showTimeDelta?: (d: number) => void } | null)?.showTimeDelta?.(meta.timeDeltaMs);
     }

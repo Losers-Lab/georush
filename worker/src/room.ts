@@ -9,16 +9,22 @@ import {
   type ClientMessage,
   type GuessOutcome,
   type Phase,
+  type RaceProgress,
+  type RacePulseEvent,
   type RoomSnapshot,
   type ServerMessage,
+  type TeamRaceStatus,
 } from "../../shared/protocol";
 import {
   DEFAULT_ROUND_CONFIG,
+  SKIP_COOLDOWN_MS,
   assignNextTeam,
   balanceTeams,
   computeBlitzDeltaMs,
+  decideVersusWinner,
   ensureTeamsPopulated,
   sanitizeRoundConfig,
+  versusLockoutMs,
   type RoundConfig,
   type TeamId,
 } from "../../shared/roundConfig";
@@ -82,6 +88,43 @@ type StoredPlayer = {
  * only: correctness of guesses stays on the hosting client, so this stays
  * relay state rather than game rules.
  */
+/**
+ * One team's private copy of the round: its own queue, cursor, found set and
+ * per-target penalties. Both teams start from the same shuffled order, so the
+ * race is fair while neither side can see the other's answers.
+ */
+type TeamBoard = {
+  queue: string[];
+  cursor: number;
+  found: string[];
+  heat: Record<string, number>;
+  foundBy: Record<string, string>;
+  streak: number;
+  skips: number;
+  lastSkipAt: number;
+  lastMissAt: number | null;
+  missCounts: Record<string, number>;
+  lockoutUntil: Record<string, number>;
+  adjudicatedMisses: string[];
+};
+
+function makeTeamBoard(queue: readonly string[]): TeamBoard {
+  return {
+    queue: [...queue],
+    cursor: 0,
+    found: [],
+    heat: {},
+    foundBy: {},
+    streak: 0,
+    skips: 0,
+    lastSkipAt: 0,
+    lastMissAt: null,
+    missCounts: {},
+    lockoutUntil: {},
+    adjudicatedMisses: [],
+  };
+}
+
 type PersistedRoom = {
   players: StoredPlayer[];
   hostId: string | null;
@@ -122,9 +165,13 @@ type PersistedRoom = {
   /** Relay-clock ms when a blitz round expires; null in stopwatch mode. */
   deadlineAt: number | null;
   /** Why the round ended; null until victory. */
-  endReason: "cleared" | "timeout" | null;
+  endReason: "cleared" | "timeout" | "forfeit" | null;
   /** Consecutive correct verdicts in blitz mode; drives +5s combo bonus. */
   blitzStreak: number;
+  /** Versus split race: one full board per team; null outside versus. */
+  teamBoards: Record<TeamId, TeamBoard> | null;
+  /** Versus victory-only: winning team, null for a dead heat. */
+  winnerTeam: TeamId | null;
   /** Seed for the victory carry-wheel; persisted so a mid-victory refresh crowns the same player. */
   wheelSeed: number | null;
   startedAt: number | null;
@@ -201,6 +248,8 @@ export class GameRoom extends DurableObject<Env> {
         deadlineAt: null,
         endReason: null,
         blitzStreak: 0,
+        teamBoards: null,
+        winnerTeam: null,
       };
       await this.persist();
     }
@@ -264,7 +313,16 @@ export class GameRoom extends DurableObject<Env> {
           this.sendTo(ws, { t: "rejected", reason: "invalid guess" });
           break;
         }
+        if (this.versusRaceActive()) {
+          // Split race: the relay is the adjudicator, so neither team waits on
+          // the host's connection and no answer ever crosses teams.
+          await this.handleVersusGuess(playerId, message.featureId);
+          break;
+        }
         this.broadcast({ t: "guess", featureId: message.featureId, byPlayer: playerId });
+        break;
+      case "skip":
+        await this.handleVersusSkip(playerId);
         break;
       case "cursor":
         this.relayCursor(ws, playerId, message.x, message.y);
@@ -446,8 +504,26 @@ export class GameRoom extends DurableObject<Env> {
       await this.resolvePackChoice(room);
       return;
     }
+    // A split race with an empty side has nobody left to race: end it now as
+    // a forfeit instead of leaving the survivors chasing a ghost.
+    if (room.phase === "playing" && room.config.mode === "versus" && room.teamBoards) {
+      const reds = room.players.filter((p) => room.teams[p.id] === "red").length;
+      const blues = room.players.filter((p) => room.teams[p.id] === "blue").length;
+      if (reds === 0 && blues > 0) {
+        await this.endVersusVictory(room, "blue", "forfeit");
+        return;
+      }
+      if (blues === 0 && reds > 0) {
+        await this.endVersusVictory(room, "red", "forfeit");
+        return;
+      }
+    }
     await this.persist();
-    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+    if (room.config.mode === "versus" && room.phase !== "lobby" && room.teamBoards) {
+      this.broadcastTeamSnapshots(room);
+    } else {
+      this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
+    }
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -537,13 +613,21 @@ export class GameRoom extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(room.packVoteDeadline);
     }
     await this.persist();
-    this.sendTo(ws, { t: "welcome", you: playerId, snapshot: this.snapshot(room, true) });
+    this.sendTo(ws, {
+      t: "welcome",
+      you: playerId,
+      snapshot: this.snapshot(room, true, room.teams[playerId] ?? null),
+    });
     if (electedHost || reclaimable) {
       this.broadcast({ t: "host", hostId: playerId });
     }
     // The joiner already holds the freshest state via welcome; re-sending
     // the identical snapshot to that socket doubles its parse for nothing.
-    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) }, ws);
+    if (room.config.mode === "versus" && room.phase !== "lobby" && room.teamBoards) {
+      this.broadcastTeamSnapshots(room, false, ws);
+    } else {
+      this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) }, ws);
+    }
   }
 
   private async start(hostId: string, packId: unknown, order: unknown, hints: unknown, rawConfig?: unknown): Promise<void> {
@@ -608,12 +692,23 @@ export class GameRoom extends DurableObject<Env> {
       room.config.mode = "coop";
     }
     if (room.config.mode === "versus") {
+      // Versus is a hint-free split race, enforced here so no client can opt in.
+      room.config.hints = false;
+      room.hintsEnabled = false;
       ensureTeamsPopulated(room.teams, room.players.map((p) => p.id));
       const vals = Object.values(room.teams);
       if (!vals.includes("red") || !vals.includes("blue")) {
         Object.assign(room.teams, balanceTeams(room.players.map((p) => p.id), () => crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32));
       }
+      // Both teams race the exact same shuffled order on private copies.
+      room.teamBoards = {
+        red: makeTeamBoard(sequence),
+        blue: makeTeamBoard(sequence),
+      };
+    } else {
+      room.teamBoards = null;
     }
+    room.winnerTeam = null;
     clearBallot(room);
     room.startedAt = Date.now();
     room.targetStartedAt = room.startedAt;
@@ -630,11 +725,20 @@ export class GameRoom extends DurableObject<Env> {
       await this.persist();
     }
     // The one broadcast that carries the order: every seat's copy for the
-    // whole round comes from right here (or their later welcome).
-    this.broadcast({ t: "snapshot", snapshot: this.snapshot(room, true) });
+    // whole round comes from right here (or their later welcome). In versus
+    // each seat receives its own team's board, never the opponent's.
+    if (room.config.mode === "versus" && room.teamBoards) {
+      this.broadcastTeamSnapshots(room, true);
+    } else {
+      this.broadcast({ t: "snapshot", snapshot: this.snapshot(room, true) });
+    }
   }
 
   private async verdict(hostId: string, outcome: unknown): Promise<void> {
+    if (this.versusRaceActive()) {
+      // The relay owns versus adjudication; a host verdict is stale (or forged).
+      return;
+    }
     if (!this.requireHost(hostId)) {
       return;
     }
@@ -737,6 +841,9 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async advance(hostId: string, index: unknown): Promise<void> {
+    if (this.versusRaceActive()) {
+      return;
+    }
     if (!this.requireHost(hostId)) {
       return;
     }
@@ -765,6 +872,9 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async win(hostId: string, seconds: unknown, guesses: unknown): Promise<void> {
+    if (this.versusRaceActive()) {
+      return;
+    }
     if (!this.requireHost(hostId)) {
       return;
     }
@@ -1009,6 +1119,8 @@ export class GameRoom extends DurableObject<Env> {
     room.endReason = null;
     room.blitzStreak = 0;
     room.foundBy = {};
+    room.teamBoards = null;
+    room.winnerTeam = null;
     await this.persist();
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
   }
@@ -1031,10 +1143,12 @@ export class GameRoom extends DurableObject<Env> {
     } else if (partial.mode === "coop" && typeof partial.hints !== "boolean") {
       room.config.hints = true;
     }
-    room.hintsEnabled = room.config.hints;
+    // sanitize forces hints off in versus; mirror that into the legacy flag.
     if (room.config.mode === "versus") {
+      room.config.hints = false;
       ensureTeamsPopulated(room.teams, room.players.map((p) => p.id));
     }
+    room.hintsEnabled = room.config.hints;
     await this.persist();
     this.broadcast({ t: "snapshot", snapshot: this.snapshot(room) });
   }
@@ -1093,6 +1207,12 @@ export class GameRoom extends DurableObject<Env> {
     room.wheelSeed = crypto.getRandomValues(new Uint32Array(1))[0];
     const stampedSeconds = room.startedAt !== null ? Math.round((Date.now() - room.startedAt) / 1000) : 0;
     const totalGuesses = Object.values(room.tallies).reduce((s, t) => s + t.correct + t.misses, 0);
+    const versus = room.config.mode === "versus" && room.teamBoards !== null;
+    const progress = versus ? this.raceProgress(room) : null;
+    const winner = progress ? decideVersusWinner(progress.red, progress.blue) : null;
+    if (versus) {
+      room.winnerTeam = winner;
+    }
     await this.persist();
     console.log(JSON.stringify({
       event: "round_complete",
@@ -1101,6 +1221,7 @@ export class GameRoom extends DurableObject<Env> {
       seconds: stampedSeconds,
       guesses: totalGuesses,
       reason: "timeout",
+      ...(winner ? { winnerTeam: winner } : {}),
     }));
     this.broadcast({
       t: "win",
@@ -1108,8 +1229,262 @@ export class GameRoom extends DurableObject<Env> {
       guesses: totalGuesses,
       wheelSeed: room.wheelSeed,
       reason: "timeout",
-      foundCount: room.found.length,
+      foundCount: versus && progress
+        ? Math.max(progress.red.foundCount, progress.blue.foundCount)
+        : room.found.length,
+      ...(progress ? { winnerTeam: winner, raceProgress: progress } : {}),
     });
+  }
+
+  /** True while a split-board versus race is live and relay-adjudicated. */
+  private versusRaceActive(): boolean {
+    const room = this.room;
+    return (
+      room !== null &&
+      room.phase === "playing" &&
+      room.config.mode === "versus" &&
+      room.teamBoards !== null
+    );
+  }
+
+  private raceProgress(room: PersistedRoom): RaceProgress {
+    const boards = room.teamBoards!;
+    const missesFor = (team: TeamId): number =>
+      room.players.reduce(
+        (sum, p) =>
+          room.teams[p.id] === team ? sum + (room.tallies[p.id]?.misses ?? 0) : sum,
+        0,
+      );
+    const status = (team: TeamId): TeamRaceStatus => {
+      const board = boards[team];
+      return {
+        foundCount: board.found.length,
+        total: board.queue.length,
+        streak: board.streak,
+        misses: missesFor(team),
+        skips: board.skips,
+        lastMissAt: board.lastMissAt,
+      };
+    };
+    const redTarget = boards.red.queue[boards.red.cursor] ?? null;
+    const blueTarget = boards.blue.queue[boards.blue.cursor] ?? null;
+    return {
+      red: status("red"),
+      blue: status("blue"),
+      sameTarget: redTarget !== null && redTarget === blueTarget,
+    };
+  }
+
+  /**
+   * Split-race guess handling: adjudicated here against the sender's own
+   * board, so the host's connection is never in the path and the opposing
+   * team only ever learns spoiler-free telemetry.
+   */
+  private async handleVersusGuess(playerId: string, featureId: string): Promise<void> {
+    const room = this.room;
+    if (!room || !room.teamBoards) return;
+    const team = room.teams[playerId];
+    if (team !== "red" && team !== "blue") return;
+    const board = room.teamBoards[team];
+    if (room.deadlineAt !== null && Date.now() >= room.deadlineAt) {
+      await this.endByTimeout(room);
+      return;
+    }
+    // Penalty box is relay-enforced: a scared client cannot click out of it.
+    if (Date.now() < (board.lockoutUntil[playerId] ?? 0)) return;
+    const target = board.queue[board.cursor] ?? null;
+    if (target === null) return;
+    const remaining = Math.max(0, board.queue.length - board.found.length);
+    const opponent: TeamId = team === "red" ? "blue" : "red";
+
+    if (board.found.includes(featureId)) {
+      // A teammate already claimed it: green flash only, no double score.
+      this.sendToTeam(team, {
+        t: "verdict",
+        outcome: { featureId, byPlayer: playerId, correct: true, remaining },
+      });
+      return;
+    }
+
+    const tally = room.tallies[playerId] ?? { correct: 0, misses: 0 };
+
+    if (featureId === target) {
+      board.found.push(featureId);
+      board.foundBy[featureId] = playerId;
+      board.cursor += 1;
+      board.streak += 1;
+      board.missCounts = {};
+      board.lockoutUntil = {};
+      board.adjudicatedMisses = [];
+      tally.correct += 1;
+      room.tallies[playerId] = tally;
+      await this.persist();
+      this.sendToTeam(team, {
+        t: "verdict",
+        outcome: {
+          featureId,
+          byPlayer: playerId,
+          correct: true,
+          remaining: Math.max(0, board.queue.length - board.found.length),
+        },
+      });
+      if (board.found.length >= board.queue.length) {
+        await this.endVersusVictory(room, team, "cleared");
+        return;
+      }
+      this.broadcastTeamSnapshots(room);
+      // Opponents get the count and the flame, never the feature id.
+      this.sendToTeam(opponent, {
+        t: "race-pulse",
+        progress: this.raceProgress(room),
+        event: { team, kind: "hit", streak: board.streak },
+      });
+      return;
+    }
+
+    const missKey = playerId + ":" + featureId;
+    if (board.adjudicatedMisses.includes(missKey)) return;
+    board.adjudicatedMisses.push(missKey);
+    const count = (board.missCounts[playerId] ?? 0) + 1;
+    board.missCounts[playerId] = count;
+    const lockoutMs = versusLockoutMs(count);
+    board.lockoutUntil[playerId] = Date.now() + lockoutMs;
+    tally.misses += 1;
+    room.tallies[playerId] = tally;
+    board.heat[target] = (board.heat[target] ?? 0) + 1;
+    board.streak = 0;
+    board.lastMissAt = Date.now();
+    await this.persist();
+    this.sendToTeam(team, {
+      t: "verdict",
+      outcome: { featureId, byPlayer: playerId, correct: false, remaining, lockoutMs },
+    });
+    this.sendToTeam(opponent, {
+      t: "race-pulse",
+      progress: this.raceProgress(room),
+      event: { team, kind: "miss", streak: 0 },
+    });
+  }
+
+  /**
+   * Skip moves the team's current target to the back of its own queue. It
+   * costs the team its streak, so cherry-picking easy regions cannot farm one.
+   */
+  private async handleVersusSkip(playerId: string): Promise<void> {
+    const room = this.room;
+    if (!room || !room.teamBoards || room.phase !== "playing") return;
+    const team = room.teams[playerId];
+    if (team !== "red" && team !== "blue") return;
+    const board = room.teamBoards[team];
+    if (board.queue.length - board.cursor <= 1) return;
+    if (Date.now() < (board.lockoutUntil[playerId] ?? 0)) return;
+    if (Date.now() - board.lastSkipAt < SKIP_COOLDOWN_MS) return;
+    const [skipped] = board.queue.splice(board.cursor, 1);
+    if (skipped === undefined) return;
+    board.queue.push(skipped);
+    board.skips += 1;
+    board.lastSkipAt = Date.now();
+    board.streak = 0;
+    // Per-target misses reset, but active teammate lockouts stay: skipping
+    // must never launder somebody else's penalty box.
+    board.missCounts = {};
+    board.adjudicatedMisses = [];
+    await this.persist();
+    const opponent: TeamId = team === "red" ? "blue" : "red";
+    this.sendToTeam(team, {
+      t: "skipped",
+      byPlayer: playerId,
+      featureId: skipped,
+      nextTarget: board.queue[board.cursor] ?? null,
+      skipAvailableAt: board.lastSkipAt + SKIP_COOLDOWN_MS,
+    });
+    this.broadcastTeamSnapshots(room);
+    this.sendToTeam(opponent, {
+      t: "race-pulse",
+      progress: this.raceProgress(room),
+      event: { team, kind: "skip", streak: 0 },
+    });
+  }
+
+  private async endVersusVictory(
+    room: PersistedRoom,
+    winner: TeamId,
+    reason: "cleared" | "forfeit",
+  ): Promise<void> {
+    if (room.phase !== "playing") return;
+    room.phase = "victory";
+    room.endReason = reason;
+    room.deadlineAt = null;
+    room.winnerTeam = winner;
+    room.wheelSeed = crypto.getRandomValues(new Uint32Array(1))[0];
+    const stampedSeconds =
+      room.startedAt !== null ? Math.round((Date.now() - room.startedAt) / 1000) : 0;
+    const totalGuesses = Object.values(room.tallies).reduce(
+      (s, t) => s + t.correct + t.misses,
+      0,
+    );
+    const progress = this.raceProgress(room);
+    await this.persist();
+    console.log(JSON.stringify({
+      event: "round_complete",
+      roomId: this.roomId,
+      packId: room.packId,
+      seconds: stampedSeconds,
+      guesses: totalGuesses,
+      reason,
+      winnerTeam: winner,
+    }));
+    this.broadcast({
+      t: "win",
+      seconds: stampedSeconds,
+      guesses: totalGuesses,
+      wheelSeed: room.wheelSeed,
+      reason,
+      foundCount: progress[winner].foundCount,
+      winnerTeam: winner,
+      raceProgress: progress,
+    });
+  }
+
+  private socketsOfTeam(team: TeamId): WebSocket[] {
+    const room = this.room;
+    if (!room) return [];
+    const out: WebSocket[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const attached = ws.deserializeAttachment() as SocketAttachment | null;
+      const pid = attached?.playerId;
+      if (pid && room.teams[pid] === team) out.push(ws);
+    }
+    return out;
+  }
+
+  private sendToTeam(team: TeamId, message: ServerMessage): void {
+    const encoded = JSON.stringify(message);
+    for (const ws of this.socketsOfTeam(team)) {
+      if (ws.readyState === WebSocket.READY_STATE_OPEN) {
+        ws.send(encoded);
+      }
+    }
+  }
+
+  /** Each socket receives the snapshot for its own team, never the other's. */
+  private broadcastTeamSnapshots(
+    room: PersistedRoom,
+    withOrder = false,
+    except?: WebSocket,
+  ): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except || ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      const attached = ws.deserializeAttachment() as SocketAttachment | null;
+      const pid = attached?.playerId ?? null;
+      const team = pid ? (room.teams[pid] ?? null) : null;
+      ws.send(
+        JSON.stringify({
+          t: "snapshot",
+          snapshot: this.snapshot(room, withOrder, team),
+        } satisfies ServerMessage),
+      );
+    }
   }
 
   private requireHost(senderId: string): boolean {
@@ -1152,6 +1527,8 @@ export class GameRoom extends DurableObject<Env> {
               targetStartedAt: (stored as Partial<PersistedRoom>).targetStartedAt ?? null,
               endReason: (stored as Partial<PersistedRoom>).endReason ?? null,
               blitzStreak: (stored as Partial<PersistedRoom>).blitzStreak ?? 0,
+              teamBoards: (stored as Partial<PersistedRoom>).teamBoards ?? null,
+              winnerTeam: (stored as Partial<PersistedRoom>).winnerTeam ?? null,
             };
       if (this.room) {
         this.room.config.hints = this.room.config.hints ?? this.room.hintsEnabled;
@@ -1176,7 +1553,21 @@ export class GameRoom extends DurableObject<Env> {
    * re-shipping hundreds of feature ids per mutation is pure egress. Only
    * those two moments pass `withOrder`.
    */
-  private snapshot(room: PersistedRoom, withOrder = false): RoomSnapshot {
+  private snapshot(
+    room: PersistedRoom,
+    withOrder = false,
+    forTeam: TeamId | null = null,
+  ): RoomSnapshot {
+    // In a split race, a seat sees its own team's board only — never the
+    // opponent's found set, target, or order.
+    const board =
+      room.phase !== "lobby" && room.config.mode === "versus" && room.teamBoards && forTeam
+        ? room.teamBoards[forTeam]
+        : null;
+    const race =
+      room.config.mode === "versus" && room.teamBoards
+        ? this.raceProgress(room)
+        : undefined;
     return {
       hostId: room.hostId,
       players: room.players.map(({ id, name, avatar }) => ({
@@ -1186,24 +1577,27 @@ export class GameRoom extends DurableObject<Env> {
       })),
       phase: room.phase,
       packId: room.packId,
-      ...(withOrder ? { order: [...room.order] } : {}),
-      orderIndex: room.orderIndex,
-      found: room.found,
-      heat: room.heat,
+      ...(withOrder ? { order: [...(board ? board.queue : room.order)] } : {}),
+      orderIndex: board ? board.cursor : room.orderIndex,
+      found: board ? board.found : room.found,
+      heat: board ? board.heat : room.heat,
       tallies: room.tallies,
-      foundBy: room.foundBy,
+      foundBy: board ? board.foundBy : room.foundBy,
       ...(room.lobbyVotes.length > 0 ? { lobbyVotes: [...room.lobbyVotes] } : {}),
       ...(Object.keys(room.packVotes).length > 0 ? { packVotes: { ...room.packVotes } } : {}),
       ...(room.packVoteDeadline !== null && room.chosenPackId === null
         ? { packVoteDeadline: room.packVoteDeadline }
         : {}),
       ...(room.chosenPackId !== null ? { chosenPackId: room.chosenPackId } : {}),
-      hintsEnabled: room.hintsEnabled,
+      hintsEnabled: board ? false : room.hintsEnabled,
       ...(room.wheelSeed !== null && room.phase === "victory"
         ? { wheelSeed: room.wheelSeed }
         : {}),
-      target:
-        room.orderIndex !== null ? (room.order[room.orderIndex] ?? null) : null,
+      target: board
+        ? (board.queue[board.cursor] ?? null)
+        : room.orderIndex !== null
+          ? (room.order[room.orderIndex] ?? null)
+          : null,
       startedAt: room.startedAt,
       targetStartedAt: room.targetStartedAt,
       serverNow: Date.now(),
@@ -1211,6 +1605,11 @@ export class GameRoom extends DurableObject<Env> {
       teams: { ...room.teams },
       deadlineAt: room.deadlineAt,
       ...(room.endReason !== null ? { endReason: room.endReason } : {}),
+      ...(race ? { raceProgress: race } : {}),
+      ...(room.config.mode === "versus" && room.phase === "victory"
+        ? { winnerTeam: room.winnerTeam }
+        : {}),
+      ...(board ? { skipAvailableAt: board.lastSkipAt + SKIP_COOLDOWN_MS } : {}),
     };
   }
 

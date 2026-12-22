@@ -33,7 +33,14 @@ export function sanitizeRoundConfig(raw: unknown, fallback: RoundConfig = DEFAUL
     const v = typeof src.timeLimitSec === "number" ? src.timeLimitSec : 60;
     timeLimitSec = (BLITZ_PRESETS as readonly number[]).includes(v) ? v : 60;
   }
-  const hints = typeof src.hints === "boolean" ? src.hints : (fallback.hints ?? true);
+  // Versus never grants hints, whatever a client payload claims: the split
+  // race has no farmable outline at all.
+  const hints =
+    mode === "versus"
+      ? false
+      : typeof src.hints === "boolean"
+        ? src.hints
+        : (fallback.hints ?? true);
   const config: RoundConfig = { mode, timer, hints };
   if (timeLimitSec !== undefined) config.timeLimitSec = timeLimitSec;
   if (typeof src.strikes === "number") config.strikes = src.strikes;
@@ -104,6 +111,39 @@ export function versusLockoutMs(missCount: number): number {
   if (missCount <= 1) return 1_500;
   if (missCount === 2) return 3_000;
   return 5_000;
+}
+
+/** Minimum gap between skips, so a 2v2 pair cannot double-skip one target. */
+export const SKIP_COOLDOWN_MS = 1_500;
+
+/**
+ * How close to the end counts as the "home stretch" panic alert. Scales with
+ * pack size so a 7-region pack warns at 2 left and a 50-region pack at 3.
+ */
+export function finalStretchThreshold(total: number): number {
+  if (!Number.isFinite(total) || total <= 0) return 1;
+  return Math.min(3, Math.max(1, Math.ceil(total * 0.2)));
+}
+
+/**
+ * Versus timeout/dead-heat resolution: most cleared wins, then better team
+ * accuracy (misses included), otherwise a true dead heat (`null`).
+ */
+export function decideVersusWinner(
+  red: { foundCount: number; misses: number },
+  blue: { foundCount: number; misses: number },
+): TeamId | null {
+  if (red.foundCount !== blue.foundCount) {
+    return red.foundCount > blue.foundCount ? "red" : "blue";
+  }
+  const accuracy = (r: { foundCount: number; misses: number }): number =>
+    r.foundCount + r.misses === 0 ? 0 : r.foundCount / (r.foundCount + r.misses);
+  const redAccuracy = accuracy(red);
+  const blueAccuracy = accuracy(blue);
+  if (redAccuracy === blueAccuracy) {
+    return null;
+  }
+  return redAccuracy > blueAccuracy ? "red" : "blue";
 }
 
 export function computeTeamScores(

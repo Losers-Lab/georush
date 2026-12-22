@@ -482,49 +482,105 @@ test("versus misses never trigger the hint, however many pile up", () => {
   h.client.dispose();
 });
 
-test("versus stalemate timer grants the shared hint after 12s", () => {
+test("versus never grants a hint, however long the target stands", () => {
   const h = harness("Tester");
   h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
-  // Fresh target, relay clock only just started: no hint yet.
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -60_000 } });
+  for (let i = 0; i < 5; i++) {
+    h.send({ t: "verdict", outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3 } });
+  }
+  const last = h.states.at(-1)!;
+  assert.equal(last.hintActive, false);
+  assert.equal(last.misses, 5);
+  h.client.dispose();
+});
+
+test("race-pulse updates opponent telemetry without touching our board", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
   h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
-  assert.equal(h.states.at(-1)!.hintActive, false);
-  // Same target 21 relay-seconds old: every seat gets the hint together.
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  const before = h.states.at(-1)!;
   h.send({
-    t: "snapshot",
-    snapshot: { ...versusPlaying, targetStartedAt: -20_000 },
-  });
-  assert.equal(h.states.at(-1)!.hintActive, true);
-  h.client.dispose();
-});
-
-test("versus stalemate hint stays off when hints are disabled", () => {
-  const h = harness("Tester");
-  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
-  h.send({
-    t: "snapshot",
-    snapshot: {
-      ...versusPlaying,
-      hintsEnabled: false,
-      config: { mode: "versus" as const, timer: "stopwatch" as const, hints: false },
-      targetStartedAt: -20_000,
+    t: "race-pulse",
+    progress: {
+      red: { foundCount: 1, total: 7, streak: 1, misses: 0, skips: 0, lastMissAt: null },
+      blue: { foundCount: 3, total: 7, streak: 4, misses: 2, skips: 1, lastMissAt: 123 },
+      sameTarget: false,
     },
+    event: { team: "blue", kind: "miss", streak: 0 },
   });
-  assert.equal(h.states.at(-1)!.hintActive, false);
-  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, null);
+  const last = h.states.at(-1)!;
+  assert.deepEqual(last.foundIds, before.foundIds);
+  assert.equal(last.target, before.target);
+  assert.equal(last.streak, before.streak);
+  assert.equal(last.raceProgress?.blue.foundCount, 3);
+  assert.equal(last.raceProgress?.blue.streak, 4);
+  // Team scores mirror the relay's race, not our local board.
+  assert.deepEqual(last.teamScores, { red: 1, blue: 3 });
+  assert.equal(last.lastRaceEvent?.kind, "miss");
+  assert.equal(last.lastRaceEvent?.team, "blue");
   h.client.dispose();
 });
 
-test("versus announces the stalemate countdown only while it is pending", () => {
+test("skipped moves our target, resets the streak, and starts the cooldown", () => {
   const h = harness("Tester");
   h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
-  // 5s into a 12s stalemate: seven seconds to go, announced.
-  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -4_000 } });
-  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, 7);
-  assert.equal(h.states.at(-1)!.hintActive, false);
-  // Past the threshold: outline is up, so the countdown disappears.
-  h.send({ t: "snapshot", snapshot: { ...versusPlaying, targetStartedAt: -12_000 } });
-  assert.equal(h.states.at(-1)!.hintActive, true);
-  assert.equal(h.states.at(-1)!.stalemateHintInSeconds, null);
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  h.send({ t: "verdict", outcome: { featureId: "f1", byPlayer: "p1", correct: true, remaining: 2 } });
+  assert.equal(h.states.at(-1)!.streak, 1);
+  h.send({
+    t: "skipped",
+    byPlayer: "p1",
+    featureId: "f2",
+    nextTarget: "f3",
+    skipAvailableAt: Date.now() + 1500,
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.target, "f3");
+  assert.equal(last.streak, 0);
+  assert.ok(last.skipCooldownMs > 0);
+  assert.equal(last.canSkip, false);
+  assert.equal(last.ticker[0]?.skipped, true);
+  h.client.dispose();
+});
+
+test("canSkip needs a remaining target and no penalty box", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  assert.equal(h.states.at(-1)!.canSkip, true);
+  // Locked out: a player cannot skip their way out of the penalty box.
+  h.send({
+    t: "verdict",
+    outcome: { featureId: "f9", byPlayer: "p1", correct: false, remaining: 3, lockoutMs: 1500 },
+  });
+  assert.equal(h.states.at(-1)!.canSkip, false);
+  h.client.dispose();
+});
+
+test("versus win carries winnerTeam and race progress into state", () => {
+  const h = harness("Tester");
+  h.send({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+  h.send({ t: "snapshot", snapshot: { ...versusPlaying } });
+  const progress = {
+    red: { foundCount: 7, total: 7, streak: 2, misses: 3, skips: 0, lastMissAt: null },
+    blue: { foundCount: 4, total: 7, streak: 0, misses: 5, skips: 1, lastMissAt: 5 },
+    sameTarget: false,
+  };
+  h.send({
+    t: "win",
+    seconds: 61,
+    guesses: 12,
+    reason: "cleared",
+    winnerTeam: "red",
+    raceProgress: progress,
+  });
+  const last = h.states.at(-1)!;
+  assert.equal(last.phase, "victory");
+  assert.equal(last.winnerTeam, "red");
+  assert.equal(last.raceProgress?.red.foundCount, 7);
+  assert.equal(last.endReason, "cleared");
   h.client.dispose();
 });
 
@@ -561,8 +617,8 @@ test("versus lockout blocks only the locked seat until the target advances", () 
   h3.client.dispose();
 });
 
-test("host adjudicate escalates versus lockout per player", async () => {
-  const outbox: { t: string; featureId?: string; outcome?: { featureId: string; byPlayer: string; correct: boolean; lockoutMs?: number } }[] = [];
+test("versus guesses are relay-adjudicated, so the host client stays silent", () => {
+  const outbox: { t: string }[] = [];
   const client = new GameClient(
     {
       onState: () => undefined,
@@ -573,51 +629,24 @@ test("host adjudicate escalates versus lockout per player", async () => {
     "Tester",
     null,
   );
-  client.connect({
-    kind: "local",
-    send: (message: { t: string }) => {
-      outbox.push(message as { t: string });
-    },
-    close: () => undefined,
-  });
-  const threePlayer = {
-    ...versusBase,
-    players: [
-      { id: "p1", name: "RedOne" },
-      { id: "p2", name: "RedTwo" },
-      { id: "p3", name: "Blue" },
-    ],
-    teams: { p1: "red" as const, p2: "red" as const, p3: "blue" as const },
-  };
-  client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
-  client.onMessage({
-    t: "snapshot",
-    snapshot: { ...threePlayer, phase: "playing", orderIndex: 0, target: "f1", startedAt: 500 },
-  });
-  // First miss: 1.5s box attached to the verdict.
-  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f9" });
-  const first = outbox.filter((m) => m.t === "verdict");
-  assert.equal(first.length, 1);
-  assert.equal(first[0].outcome?.lockoutMs, 1500);
-  // A click inside the box is swallowed: no verdict, no steal.
-  outbox.length = 0;
-  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f8" });
-  assert.equal(outbox.filter((m) => m.t === "verdict").length, 0);
-  // Teammate and opponent guesses still adjudicate while p1 sits out.
-  client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f7" });
-  client.onMessage({ t: "guess", byPlayer: "p3", featureId: "f6" });
-  const others = outbox.filter((m) => m.t === "verdict");
-  assert.equal(others.length, 2);
-  assert.equal(others[0].outcome?.lockoutMs, 1500);
-  assert.equal(others[1].outcome?.lockoutMs, 1500);
-  // Once the box expires, the next miss escalates to the 3s tier.
-  await new Promise((resolve) => setTimeout(resolve, 1700));
-  outbox.length = 0;
-  client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f8" });
-  const second = outbox.filter((m) => m.t === "verdict");
-  assert.equal(second.length, 1);
-  assert.equal(second[0].outcome?.lockoutMs, 3000);
-  client.dispose();
+  try {
+    client.connect({
+      kind: "local",
+      send: (message: { t: string }) => {
+        outbox.push(message);
+      },
+      close: () => undefined,
+    });
+    client.onMessage({ t: "welcome", you: "p1", snapshot: { ...baseSnapshot } });
+    client.onMessage({ t: "snapshot", snapshot: { ...versusPlaying } });
+    outbox.length = 0;
+    // The relay adjudicates split-race guesses; even a host must not rule them.
+    client.onMessage({ t: "guess", byPlayer: "p1", featureId: "f9" });
+    client.onMessage({ t: "guess", byPlayer: "p2", featureId: "f8" });
+    assert.equal(outbox.filter((m) => m.t === "verdict").length, 0);
+  } finally {
+    client.dispose();
+  }
 });
 
 test("enemy miss in versus leaves our streak and combo audio intact", () => {

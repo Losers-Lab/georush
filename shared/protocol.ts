@@ -9,6 +9,30 @@ export type Phase = "lobby" | "playing" | "victory";
 
 export type { GameMode, TeamId, TimerMode, MapModifier, RoundConfig } from "./roundConfig";
 
+/** Spoiler-free race telemetry for one team board. */
+export type TeamRaceStatus = {
+  foundCount: number;
+  total: number;
+  streak: number;
+  misses: number;
+  skips: number;
+  /** Relay-clock ms of most recent miss; clients animate an opponent whiff. */
+  lastMissAt: number | null;
+};
+
+export type RaceProgress = {
+  red: TeamRaceStatus;
+  blue: TeamRaceStatus;
+  /** True when both teams hunt the exact same region (never leaks which). */
+  sameTarget: boolean;
+};
+
+export type RacePulseEvent = {
+  team: import("./roundConfig").TeamId;
+  kind: "hit" | "miss" | "skip";
+  streak: number;
+};
+
 export type RoomSnapshot = {
   hostId: string | null;
   players: Player[];
@@ -62,7 +86,13 @@ export type RoomSnapshot = {
   /** Relay-clock epoch ms when a blitz round expires; null/absent in stopwatch mode. */
   deadlineAt?: number | null;
   /** Victory-only: why the round ended (absent on legacy relays -> "cleared"). */
-  endReason?: "cleared" | "timeout";
+  endReason?: "cleared" | "timeout" | "forfeit";
+  /** Versus: spoiler-free live race telemetry for both boards. */
+  raceProgress?: RaceProgress;
+  /** Versus victory-only: the winning team; null is a dead heat. */
+  winnerTeam?: import("./roundConfig").TeamId | null;
+  /** Versus: relay-clock ms when your team's skip cooldown clears. */
+  skipAvailableAt?: number | null;
 };
 
 export type GuessOutcome = {
@@ -108,6 +138,8 @@ export type ClientMessage =
   | { t: "set-config"; config: Partial<import("./roundConfig").RoundConfig> }
   | { t: "set-team"; team: import("./roundConfig").TeamId; targetPlayerId?: string }
   | { t: "balance-teams" }
+  /** Versus race: move your current target to the back of your team's queue. */
+  | { t: "skip" }
   | { t: "blitz-timeout" };
 
 export type ServerMessage =
@@ -116,7 +148,9 @@ export type ServerMessage =
   | { t: "host"; hostId: string }
   | { t: "guess"; featureId: string; byPlayer: string }
   | { t: "verdict"; outcome: GuessOutcome }
-  | { t: "win"; seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout"; foundCount?: number }
+  | { t: "win"; seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout" | "forfeit"; foundCount?: number; winnerTeam?: import("./roundConfig").TeamId | null; raceProgress?: RaceProgress }
+  | { t: "race-pulse"; progress: RaceProgress; event: RacePulseEvent }
+  | { t: "skipped"; byPlayer: string; featureId: string; nextTarget: string | null; skipAvailableAt: number }
   | { t: "cursor"; byPlayer: string; x: number; y: number }
   | { t: "rejected"; reason: string }
   | { t: "pong" };

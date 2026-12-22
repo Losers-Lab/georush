@@ -298,6 +298,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
   const waitingNote = el("p", "waiting-note hidden");
   waitingNote.textContent = "Pick a map — when everyone has (or time runs out), one wins at random.";
   const rollBanner = el("p", "roll-banner hidden");
+  const rulesBlurb = el("p", "lobby-rules hidden");
 
   panel.append(
     heading,
@@ -311,6 +312,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     searchInput,
     packScroller,
     rollBanner,
+    rulesBlurb,
     hintsToggle,
     startButton,
     randomButton,
@@ -527,7 +529,7 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     const locked = chosen !== null && !revealFailed;
     startButton.classList.toggle("hidden", !isHost || locked);
     randomButton.classList.toggle("hidden", !isHost || locked);
-    hintsToggle.classList.toggle("hidden", !isHost || locked);
+    hintsToggle.classList.toggle("hidden", !isHost || locked || state?.config?.mode === "versus");
     waitingNote.classList.toggle("hidden", isHost || locked);
     startButton.disabled = !selectedPackId;
     const descriptor = selectedPackId ? deps.store.byId(selectedPackId) : null;
@@ -558,10 +560,18 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     clockRow.classList.toggle("hidden", false);
     if (!isHost) {
       configSummary.classList.remove("hidden");
-      const hintsTxt = state.config.hints ? "Hints On" : "Hints Off";
       const modeTxt = versus ? "⚔️ Team Versus" : "Co-op";
-      const clockTxt = blitz ? `⚡ Blitz ${limit}s` : "⏱ Stopwatch";
-      setText(configSummary, `${modeTxt} · ${clockTxt} · ${hintsTxt}`);
+      if (versus) {
+        // Versus is hint-free and played as a race, so "Hints Off" is noise.
+        setText(
+          configSummary,
+          blitz ? `${modeTxt} · ⚡ Blitz ${limit}s` : `${modeTxt} · ⏱ Race to 100%`,
+        );
+      } else {
+        const hintsTxt = state.config.hints ? "Hints On" : "Hints Off";
+        const clockTxt = blitz ? `⚡ Blitz ${limit}s` : "⏱ Stopwatch";
+        setText(configSummary, `${modeTxt} · ${clockTxt} · ${hintsTxt}`);
+      }
       modeSeg.classList.add("hidden");
       clockSeg.classList.add("hidden");
     } else {
@@ -572,9 +582,17 @@ export function createLobbyScreen(container: HTMLElement, deps: LobbyDeps): Scre
     if (document.activeElement !== hintsCheck) {
       hintsCheck.checked = state.config.hints;
     }
-    // Versus hints are a shared 12s stalemate breaker, never a miss reward —
-    // say so on the toggle so nobody hunts for a farming trick.
+    // Versus hints are gone entirely; the rule blurb explains the race instead.
     setText(hintsLabel, versus ? "Show shared hint after 12s stalemate" : "Show hints after 3 misses");
+    if (versus) {
+      setText(
+        rulesBlurb,
+        blitz
+          ? "Own map per team · Same order · Most cleared before 00:00 wins · Hints off · Skip allowed"
+          : "Own map per team · Same order · First to 100% wins · Hints off · Skip allowed",
+      );
+    }
+    rulesBlurb.classList.toggle("hidden", !versus);
     balanceBtn.classList.toggle("hidden", !isHost || !versus);
   }
 

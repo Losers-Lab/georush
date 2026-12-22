@@ -1,4 +1,10 @@
-import type { GuessOutcome, RoomSnapshot, ServerMessage } from "../../../shared/protocol";
+import type {
+  GuessOutcome,
+  RaceProgress,
+  RacePulseEvent,
+  RoomSnapshot,
+  ServerMessage,
+} from "../../../shared/protocol";
 import type {
   RoundConfig,
   TeamId,
@@ -17,8 +23,6 @@ const TICK_MS = 250;
 const NOTICE_MS = 4000;
 const MAX_NAME_LENGTH = 32;
 const TICKER_SIZE = 4;
-/** Versus stalemate: every seat gets the shared hint together past this. */
-const STALEMATE_HINT_MS = 12_000;
 
 export type VerdictMeta = {
   streak: number;
@@ -31,6 +35,8 @@ export type TickerEntry = {
   byPlayer: string;
   featureId: string;
   correct: boolean;
+  /** Versus skip: the row reads "skipped X -> back of queue". */
+  skipped?: boolean;
 };
 
 export type ScoreRow = {
@@ -63,7 +69,7 @@ export type GameState = {
   yourTeam: TeamId | null;
   teamScores: { red: number; blue: number };
   deadlineAt: number | null;
-  endReason: "cleared" | "timeout" | null;
+  endReason: "cleared" | "timeout" | "forfeit" | null;
   foundCountAtEnd: number | null;
   /** Wrong attempts it took to find each region; drives fill-color tiers. */
   missesByRegion: Record<string, number>;
@@ -82,11 +88,16 @@ export type GameState = {
   hintActive: boolean;
   /** This seat's versus penalty-box lockout, ms remaining; 0 when free. */
   lockoutRemainingMs: number;
-  /**
-   * Versus with hints on: whole seconds until the shared stalemate outline
-   * appears; null when it is already active, hints are off, or not versus.
-   */
-  stalemateHintInSeconds: number | null;
+  /** Versus: spoiler-free race telemetry for both teams. */
+  raceProgress: RaceProgress | null;
+  /** Versus: the freshest opponent event, for whiff/skip/flame cues. */
+  lastRaceEvent: (RacePulseEvent & { at: number }) | null;
+  /** Versus victory: relay-decided winner; null is a dead heat. */
+  winnerTeam: TeamId | null;
+  /** Versus: ms until this team may skip again; 0 when ready. */
+  skipCooldownMs: number;
+  /** Versus: the Skip action is available right now. */
+  canSkip: boolean;
   /** Host's choice at start: does this round grant miss-streak hints. */
   hintsEnabled: boolean;
   /** Victory-only relay seed for the carry wheel; survives a mid-victory refresh. */
@@ -94,7 +105,7 @@ export type GameState = {
   streak: number;
   bestStreak: number;
   ticker: TickerEntry[];
-  win: { seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout"; foundCount?: number } | null;
+  win: { seconds: number; guesses: number; wheelSeed?: number; reason?: "cleared" | "timeout" | "forfeit"; foundCount?: number } | null;
   scoreboard: ScoreRow[];
   notice: { text: string; kind: "info" | "error" } | null;
 };
@@ -142,7 +153,7 @@ export class GameClient {
   private config: RoundConfig = { ...DEFAULT_ROUND_CONFIG };
   private teams: Record<string, TeamId> = {};
   private deadlineAt: number | null = null;
-  private endReason: "cleared" | "timeout" | null = null;
+  private endReason: "cleared" | "timeout" | "forfeit" | null = null;
   private foundCountAtEnd: number | null = null;
   private timeoutNudged = false;
   private tallies = new Map<string, PlayerTally>();
@@ -157,13 +168,19 @@ export class GameClient {
   private adjudicatedMisses = new Set<string>();
   /** Relay-clock ms when the current target was presented; stalemate clock. */
   private targetStartedAt: number | null = null;
-  /** Host-side: consecutive misses per player on the current target. */
+  /** Host-side: consecutive misses per player on the current target (Co-op only now). */
   private versusMissCounts = new Map<string, number>();
-  /** Host-side: penalty-box expiry per player on the current target. */
+  /** Host-side: penalty-box expiry per player on the current target (Co-op only now). */
   private versusLockoutUntil = new Map<string, number>();
   /** This seat's penalty-box expiry; null when free to click. */
   private lockoutUntil: number | null = null;
   private lockoutTimer: ReturnType<typeof setInterval> | null = null;
+  /** Versus race telemetry, straight from the relay. */
+  private raceProgress: RaceProgress | null = null;
+  private lastRaceEvent: (RacePulseEvent & { at: number }) | null = null;
+  private winnerTeam: TeamId | null = null;
+  /** Relay-clock ms when this team's skip cooldown clears. */
+  private skipAvailableAt: number | null = null;
   private notice: GameState["notice"] = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval>;
@@ -250,8 +267,30 @@ export class GameClient {
         break;
       }
       case "guess":
-        this.adjudicate(message.byPlayer, message.featureId);
+        // Versus is adjudicated by the relay now; only Co-op hosts rule here.
+        if (this.config.mode !== "versus") {
+          this.adjudicate(message.byPlayer, message.featureId);
+        }
         break;
+      case "race-pulse":
+        // Spoiler-free opponent telemetry: counts, flame, miss, skip.
+        this.raceProgress = message.progress;
+        this.lastRaceEvent = { ...message.event, at: Date.now() };
+        break;
+      case "skipped": {
+        this.missedRegions.clear();
+        this.pendingGuesses.clear();
+        this.streak = 0;
+        this.skipAvailableAt = message.skipAvailableAt;
+        if (this.snapshot) {
+          this.snapshot = { ...this.snapshot, target: message.nextTarget };
+        }
+        this.ticker = [
+          { byPlayer: message.byPlayer, featureId: message.featureId, correct: false, skipped: true },
+          ...this.ticker,
+        ].slice(0, TICKER_SIZE);
+        break;
+      }
       case "verdict":
         this.absorbVerdict(message.outcome);
         break;
@@ -263,6 +302,12 @@ export class GameClient {
         return;
       case "win":
         this.win = { seconds: message.seconds, guesses: message.guesses, wheelSeed: message.wheelSeed, reason: message.reason, foundCount: message.foundCount };
+        if (message.raceProgress !== undefined) {
+          this.raceProgress = message.raceProgress;
+        }
+        if (message.winnerTeam !== undefined) {
+          this.winnerTeam = message.winnerTeam;
+        }
         this.endReason = message.reason ?? "cleared";
         this.foundCountAtEnd = message.foundCount ?? this.snapshot?.found.length ?? null;
         if (this.snapshot) {
@@ -386,6 +431,37 @@ export class GameClient {
     return this.lockoutUntil !== null && Date.now() < this.lockoutUntil;
   }
 
+  /** Versus: move the current target to the back of this team's queue. */
+  skip(): boolean {
+    if (!this.canSkipNow()) {
+      return false;
+    }
+    this.send({ t: "skip" });
+    return true;
+  }
+
+  private canSkipNow(): boolean {
+    const snapshot = this.snapshot;
+    if (!snapshot || snapshot.phase !== "playing" || this.config.mode !== "versus") {
+      return false;
+    }
+    if (this.isLockedOut()) {
+      return false;
+    }
+    const remaining = snapshot.order.length - snapshot.found.length;
+    if (remaining <= 1) {
+      return false;
+    }
+    return this.skipCooldownMs() === 0;
+  }
+
+  private skipCooldownMs(): number {
+    if (this.skipAvailableAt === null) {
+      return 0;
+    }
+    return Math.max(0, this.skipAvailableAt - this.relayNow());
+  }
+
   /** False means the click was swallowed locally and needs its own feedback. */
   guess(featureId: string): boolean {
     const snapshot = this.snapshot;
@@ -488,6 +564,15 @@ export class GameClient {
     if (snapshot.endReason !== undefined) {
       this.endReason = snapshot.endReason;
     }
+    if (snapshot.raceProgress !== undefined) {
+      this.raceProgress = snapshot.raceProgress;
+    }
+    if (snapshot.winnerTeam !== undefined) {
+      this.winnerTeam = snapshot.winnerTeam;
+    }
+    if (snapshot.skipAvailableAt !== undefined) {
+      this.skipAvailableAt = snapshot.skipAvailableAt ?? null;
+    }
     if (snapshot.wheelSeed !== undefined) {
       this.wheelSeed = snapshot.wheelSeed;
     }
@@ -530,6 +615,10 @@ export class GameClient {
     this.endReason = null;
     this.foundCountAtEnd = null;
     this.timeoutNudged = false;
+    this.raceProgress = null;
+    this.lastRaceEvent = null;
+    this.winnerTeam = null;
+    this.skipAvailableAt = null;
     this.tallies.clear();
     this.ticker = [];
     this.win = null;
@@ -688,8 +777,10 @@ export class GameClient {
       ].slice(0, TICKER_SIZE);
       this.events.onVerdict(outcome, { streak: this.streak, brokenStreak: 0, fast, timeDeltaMs: outcome.timeDeltaMs });
 
+      // Co-op keeps host advancement; in versus the relay already advanced
+      // this team's board and decides the win, so the client sends nothing.
       const next = this.snapshot;
-      if (this.isHost() && next && next.phase === "playing" && outcome.correct) {
+      if (!versus && this.isHost() && next && next.phase === "playing" && outcome.correct) {
         if (next.found.length >= next.order.length) {
           this.send({
             t: "win",
@@ -745,38 +836,18 @@ export class GameClient {
   }
 
   /**
-   * Relay-clock time the current target was presented. Legacy relays omit
-   * targetStartedAt; the local shown-at converts onto the relay clock.
-   */
-  private targetStartRelay(): number {
-    return this.targetStartedAt ?? this.targetShownAt + (this.clockOffset ?? 0);
-  }
-
-  /**
-   * Co-op keeps the earned 3-miss hint. Versus never hints from misses
-   * (that would be farmable); instead every seat gets the same outline
-   * together once the target survives 12s — a shared stalemate breaker.
+   * Co-op keeps the earned 3-miss hint. Versus has no hints at all: no miss
+   * reward and no stalemate outline, so there is nothing to farm.
    */
   private computeHintActive(target: string | null): boolean {
-    if (!this.hintsEnabled || target === null) {
+    if (this.config.mode === "versus") {
       return false;
     }
-    if (this.config.mode === "versus") {
-      return this.relayNow() - this.targetStartRelay() >= STALEMATE_HINT_MS;
-    }
-    return (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES;
-  }
-
-  /**
-   * Versus with hints on: seconds until the shared stalemate outline lands,
-   * so the HUD can announce it instead of the outline appearing from nowhere.
-   */
-  private stalemateHintInSeconds(target: string | null): number | null {
-    if (this.config.mode !== "versus" || !this.hintsEnabled || target === null) {
-      return null;
-    }
-    const remain = STALEMATE_HINT_MS - (this.relayNow() - this.targetStartRelay());
-    return remain > 0 ? Math.ceil(remain / 1000) : null;
+    return (
+      this.hintsEnabled &&
+      target !== null &&
+      (this.missesByTarget.get(target) ?? 0) >= HINT_AFTER_MISSES
+    );
   }
 
   private isHost(): boolean {
@@ -873,7 +944,13 @@ export class GameClient {
     const snapshot = this.snapshot;
     const target = snapshot?.target ?? null;
     const yourTeam = this.you ? (this.teams[this.you] ?? null) : null;
-    const teamScores = computeTeamScores(snapshot?.found ?? [], this.foundByRegion, this.teams);
+    const teamScores = this.raceProgress
+      ? {
+          red: this.raceProgress.red.foundCount,
+          blue: this.raceProgress.blue.foundCount,
+        }
+      : computeTeamScores(snapshot?.found ?? [], this.foundByRegion, this.teams);
+    const skipCooldownMs = this.skipCooldownMs();
     this.events.onState({
       phase: snapshot?.phase ?? "boot",
       connectionKind: this.connection?.kind ?? null,
@@ -917,7 +994,11 @@ export class GameClient {
       hintActive: this.computeHintActive(target),
       lockoutRemainingMs:
         this.lockoutUntil !== null ? Math.max(0, this.lockoutUntil - Date.now()) : 0,
-      stalemateHintInSeconds: this.stalemateHintInSeconds(target),
+      raceProgress: this.raceProgress,
+      lastRaceEvent: this.lastRaceEvent,
+      winnerTeam: this.winnerTeam,
+      skipCooldownMs,
+      canSkip: this.canSkipNow(),
       ticker: this.ticker,
       win: this.win,
       scoreboard: (snapshot?.players ?? []).map((player) => {

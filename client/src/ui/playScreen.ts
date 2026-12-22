@@ -1,6 +1,8 @@
 import type { GameClient, GameState } from "../game/gameClient";
 import type { MapPack } from "../../../shared/mappack";
 import type { MapView } from "../map/mapView";
+import type { RaceProgress, TeamRaceStatus } from "../../../shared/protocol";
+import { finalStretchThreshold, type TeamId } from "../../../shared/roundConfig";
 import { sfx } from "../audio/sfx";
 import { accuracyPercent, el, formatClock, setText, type Screen } from "./dom";
 
@@ -10,22 +12,47 @@ export type PlayDeps = {
   packOf(): MapPack | null;
 };
 
+type RaceRow = {
+  root: HTMLElement;
+  tag: HTMLElement;
+  fill: HTMLElement;
+  fx: HTMLElement;
+  count: HTMLElement;
+};
+
+function buildRaceRow(team: TeamId): RaceRow {
+  const root = el("div", `race-row ${team}`);
+  const label = el("span", "race-label", team === "red" ? "🔴 Red" : "🔵 Blue");
+  const tag = el("span", "race-tag hidden", "YOU");
+  label.append(tag);
+  const track = el("div", "race-track");
+  const fill = el("div", `race-fill ${team}`);
+  const flag = el("span", "race-flag", "🏁");
+  flag.setAttribute("aria-hidden", "true");
+  track.append(fill, flag);
+  const meta = el("span", "race-meta");
+  const fx = el("span", "race-fx");
+  const count = el("strong", "race-count", "0/0");
+  meta.append(fx, count);
+  root.append(label, track, meta);
+  return { root, tag, fill, fx, count };
+}
+
 /**
  * Playing HUD: shared prompt banner with the headline numbers (found, time,
- * accuracy), hint chip after repeated misses, recent-hits ticker, zoom pad.
- * The map itself fills the screen behind it.
+ * accuracy), Co-op hint chip, recent-hits ticker, zoom pad. In Versus the
+ * tug-of-war is replaced by a spoiler-free dual race track.
  */
 export type PlayScreen = Screen & { showTimeDelta(deltaMs: number): void };
+
 export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlayScreen {
   const hud = el("div", "hud");
-  const versusBar = el("div", "versus-bar hidden");
-  const redSide = el("span", "versus-side red");
-  const track = el("div", "versus-track");
-  const redFill = el("div", "versus-fill red");
-  const blueFill = el("div", "versus-fill blue");
-  track.append(redFill, blueFill);
-  const blueSide = el("span", "versus-side blue");
-  versusBar.append(redSide, track, blueSide);
+
+  const raceBar = el("div", "race-bar hidden");
+  const redRow = buildRaceRow("red");
+  const blueRow = buildRaceRow("blue");
+  const raceCallout = el("div", "race-callout hidden");
+  raceBar.append(redRow.root, blueRow.root, raceCallout);
 
   const top = el("div", "hud-top");
   const prompt = el("div", "prompt");
@@ -34,15 +61,19 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
   prompt.append(promptName);
   const comboChip = el("span", "combo-chip hidden");
   prompt.append(comboChip);
-  const hintTimer = el("span", "hint-timer hidden");
-  prompt.append(hintTimer);
+
   const stats = el("div", "hud-stats");
   const foundStat = el("span", "stat found-stat");
   const timeStat = el("span", "stat time");
   const accuracyStat = el("span", "stat bad");
-  const lockBadge = el("span", "stat lock hidden");
-  lockBadge.setAttribute("aria-live", "polite");
-  stats.append(foundStat, timeStat, accuracyStat, lockBadge);
+  stats.append(foundStat, timeStat, accuracyStat);
+
+  const skipButton = el("button", "btn-ghost skip-btn hidden");
+  skipButton.type = "button";
+  skipButton.textContent = "⏭ Skip";
+  skipButton.title = "Move this target to the back of your team's queue (S)";
+  skipButton.addEventListener("click", () => deps.client.skip());
+
   const menuButton = el("button", "btn-ghost menu-btn");
   menuButton.type = "button";
   menuButton.title = "Vote to return to the menu — it happens once everyone votes";
@@ -58,10 +89,13 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
     sfx.toggle();
     renderSfx();
   });
-  top.append(prompt, stats, menuButton, sfxButton);
+  top.append(prompt, stats, skipButton, menuButton, sfxButton);
 
   const hintChip = el("div", "hud-hint hidden");
   hintChip.textContent = "Tough one? The answer is outlined on the map.";
+
+  const lockBadge = el("div", "hud-lock hidden");
+  lockBadge.setAttribute("aria-live", "polite");
 
   const ticker = el("div", "hud-ticker");
 
@@ -86,7 +120,7 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
   // Prompt bar lives at the BOTTOM of the stack: mobile embeds lose the top
   // of the viewport to platform chrome, and the target name is the one thing
   // every player must always see.
-  hud.append(versusBar, hintChip, ticker, zoomControls, top);
+  hud.append(raceBar, hintChip, lockBadge, ticker, zoomControls, top);
   container.append(hud);
 
   const panHint = el("div", "pan-hint hidden", "Drag to pan · Pinch to zoom");
@@ -132,6 +166,10 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
     return state.players.find((player) => player.id === id)?.name ?? "Someone";
   }
 
+  function teamLabel(team: TeamId): string {
+    return team === "red" ? "Red" : "Blue";
+  }
+
   let lastHeartbeatSec: number | null = null;
   function showTimeDelta(deltaMs: number): void {
     const pill = el("span", deltaMs > 4000 ? "time-delta combo" : deltaMs > 0 ? "time-delta bonus" : "time-delta penalty");
@@ -142,6 +180,152 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
     setTimeout(() => pill.remove(), 780);
   }
 
+  // --- Versus suspense bookkeeping -----------------------------------------
+  let prevLeader: TeamId | "tie" | null = null;
+  let prevPhase: string | null = null;
+  let finalStretchFired = false;
+  let handledEventAt = 0;
+  let transientUntil = 0;
+  let transientText = "";
+  let fxTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resetSuspense(): void {
+    prevLeader = null;
+    finalStretchFired = false;
+    handledEventAt = 0;
+    transientUntil = 0;
+    transientText = "";
+    if (fxTimer !== null) {
+      clearTimeout(fxTimer);
+      fxTimer = null;
+    }
+  }
+
+  function paintRaceRow(row: RaceRow, status: TeamRaceStatus, isYou: boolean): void {
+    const ratio = status.total === 0 ? 0 : (status.foundCount / status.total) * 100;
+    row.fill.style.width = `${ratio}%`;
+    setText(row.count, `${status.foundCount}/${status.total}`);
+    row.tag.classList.toggle("hidden", !isYou);
+    if (status.streak >= 2) {
+      setText(row.fx, `🔥x${status.streak}`);
+      row.fx.classList.add("hot");
+    } else {
+      setText(row.fx, "");
+      row.fx.classList.remove("hot");
+    }
+  }
+
+  function flashFx(row: RaceRow, glyph: string, className: string): void {
+    setText(row.fx, glyph);
+    row.fx.classList.remove("hot");
+    retrigger(row.root, className);
+    if (fxTimer !== null) {
+      clearTimeout(fxTimer);
+    }
+    fxTimer = setTimeout(() => {
+      fxTimer = null;
+      setText(row.fx, "");
+    }, 900);
+  }
+
+  /** Skip hotkey: Versus only, ignoring typing and modifier combos. */
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key.toLowerCase() !== "s" || event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target?.isContentEditable
+    ) {
+      return;
+    }
+    if (skipButton.classList.contains("hidden") || skipButton.disabled) {
+      return;
+    }
+    event.preventDefault();
+    deps.client.skip();
+  };
+  window.addEventListener("keydown", onKeyDown);
+
+  function updateRace(state: GameState, progress: RaceProgress): void {
+    const youTeam = state.yourTeam;
+    const oppTeam: TeamId | null =
+      youTeam === "red" ? "blue" : youTeam === "blue" ? "red" : null;
+    const red = progress.red;
+    const blue = progress.blue;
+    paintRaceRow(redRow, red, youTeam === "red");
+    paintRaceRow(blueRow, blue, youTeam === "blue");
+
+    // Fresh opponent event: whiff shake on a miss, blink on a skip.
+    const event = state.lastRaceEvent;
+    if (event && event.at !== handledEventAt && event.team !== youTeam) {
+      handledEventAt = event.at;
+      const row = event.team === "red" ? redRow : blueRow;
+      if (event.kind === "miss") {
+        flashFx(row, "✖", "whiff");
+      } else if (event.kind === "skip") {
+        flashFx(row, "⏭", "blink");
+      }
+    }
+
+    const oppStatus = oppTeam ? progress[oppTeam] : null;
+    const oppRemaining = oppStatus ? oppStatus.total - oppStatus.foundCount : Number.POSITIVE_INFINITY;
+    const danger =
+      oppStatus !== null && oppRemaining > 0 && oppRemaining <= finalStretchThreshold(oppStatus.total);
+    if (oppTeam) {
+      const row = oppTeam === "red" ? redRow : blueRow;
+      row.root.classList.toggle("danger", danger);
+      const own = oppTeam === "red" ? blueRow : redRow;
+      own.root.classList.remove("danger");
+    }
+    if (danger && oppStatus && !finalStretchFired) {
+      finalStretchFired = true;
+      sfx.finalStretch();
+    }
+
+    // Lead change (only once both sides have scored something).
+    const leader: TeamId | "tie" =
+      red.foundCount === blue.foundCount ? "tie" : red.foundCount > blue.foundCount ? "red" : "blue";
+    if (
+      prevLeader !== null &&
+      leader !== "tie" &&
+      prevLeader !== leader &&
+      red.foundCount + blue.foundCount > 0
+    ) {
+      const youLead = leader === youTeam;
+      transientText = youLead ? "⚡ You took the lead!" : `⚡ ${teamLabel(leader)} took the lead!`;
+      transientUntil = Date.now() + 2400;
+      sfx.leadChange(youLead);
+    }
+    prevLeader = leader;
+
+    // Callout priority: danger > transient lead change > neck-and-neck.
+    let callout: string | null = null;
+    let tone = "info";
+    if (danger && oppTeam) {
+      callout = `🚨 ${teamLabel(oppTeam)} has ${oppRemaining} left!`;
+      tone = "danger";
+    } else if (Date.now() < transientUntil) {
+      callout = transientText;
+      tone = "lead";
+    } else if (
+      progress.sameTarget &&
+      red.foundCount === blue.foundCount &&
+      red.foundCount > 0
+    ) {
+      callout = "⚔️ Neck & neck — same target!";
+      tone = "info";
+    }
+    if (callout === null) {
+      raceCallout.classList.add("hidden");
+    } else {
+      setText(raceCallout, callout);
+      raceCallout.className = `race-callout ${tone}`;
+    }
+  }
+
   return {
     showTimeDelta,
     update(state: GameState): void {
@@ -149,22 +333,17 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       const versus = state.config.mode === "versus";
       const blitz = state.config.timer === "blitz";
       hud.classList.toggle("versus", versus);
-      versusBar.classList.toggle("hidden", !versus);
-      if (versus) {
-        const red = state.teamScores.red;
-        const blue = state.teamScores.blue;
-        const total = Math.max(1, red + blue);
-        redFill.style.width = red + blue === 0 ? "50%" : `${(red / total) * 100}%`;
-        blueFill.style.width = red + blue === 0 ? "50%" : `${(blue / total) * 100}%`;
-        setText(redSide, `🔴 Red `);
-        const rs = el("strong", undefined, String(red));
-        redSide.replaceChildren(document.createTextNode("🔴 Red "), rs);
-        blueSide.replaceChildren();
-        const bs = el("strong", undefined, String(blue));
-        blueSide.append(bs, document.createTextNode(" Blue 🔵"));
-        redSide.classList.toggle("mine", state.yourTeam === "red");
-        blueSide.classList.toggle("mine", state.yourTeam === "blue");
+      raceBar.classList.toggle("hidden", !versus);
+
+      if (state.phase !== prevPhase) {
+        prevPhase = state.phase;
+        resetSuspense();
       }
+
+      if (versus && state.raceProgress) {
+        updateRace(state, state.raceProgress);
+      }
+
       setText(promptName, state.target !== null ? featureName(pack, state.target) : "…");
       setText(foundStat, `${state.foundIds.length} / ${state.orderLength}`);
       const secs = blitz ? (state.remainingSeconds ?? 0) : state.elapsedSeconds;
@@ -184,17 +363,22 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       setText(accuracyStat, accuracyPercent(state.correct, attempts));
       accuracyStat.classList.toggle("bad", attempts === 0 || state.correct < state.misses);
       accuracyStat.classList.toggle("good", attempts > 0 && state.correct >= state.misses);
-      // Versus hints are a shared 12s stalemate breaker, never a miss reward.
-      setText(hintChip, versus ? "Stalemate! The answer is outlined for everyone." : "Tough one? The answer is outlined on the map.");
       hintChip.classList.toggle("hidden", !state.hintActive);
-      // Countdown so the shared outline never appears out of nowhere; absent
-      // entirely when hints are off (no stalemate scenario at all).
-      const hintIn = state.stalemateHintInSeconds;
-      hintTimer.classList.toggle("hidden", hintIn === null || state.hintActive);
-      if (hintIn !== null && !state.hintActive) {
-        setText(hintTimer, `⏳ Shared hint in ${hintIn}s`);
+
+      // Skip: Versus only, with a live cooldown readout on the button.
+      skipButton.classList.toggle("hidden", !versus);
+      if (versus) {
+        skipButton.disabled = !state.canSkip;
+        if (state.canSkip) {
+          setText(skipButton, "⏭ Skip");
+        } else if (state.skipCooldownMs > 0) {
+          setText(skipButton, `⏭ ${(state.skipCooldownMs / 1000).toFixed(1)}s`);
+        } else {
+          setText(skipButton, "⏭ Skip");
+        }
       }
-      // Penalty-box countdown: prominent, drains while the seat is locked.
+
+      // Penalty box pill: floats above the HUD row, never crowds the stats.
       const locked = state.lockoutRemainingMs > 0;
       lockBadge.classList.toggle("hidden", !locked);
       if (locked) {
@@ -240,7 +424,7 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
         ...state.ticker.map((entry) => {
           const row = el(
             "div",
-            `ticker-row ${entry.correct ? "good" : "bad"}`,
+            `ticker-row ${entry.skipped ? "skip" : entry.correct ? "good" : "bad"}`,
           );
           const entryTeam = state.teams[entry.byPlayer] ?? null;
           const who = el(
@@ -251,9 +435,11 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
           const what = el(
             "span",
             "what",
-            entry.correct
-              ? ` found ${featureName(pack, entry.featureId)}`
-              : ` missed on ${featureName(pack, entry.featureId)}`,
+            entry.skipped
+              ? ` skipped ${featureName(pack, entry.featureId)} → back of queue`
+              : entry.correct
+                ? ` found ${featureName(pack, entry.featureId)}`
+                : ` missed on ${featureName(pack, entry.featureId)}`,
           );
           row.append(who, what);
           return row;
@@ -261,6 +447,11 @@ export function createPlayScreen(container: HTMLElement, deps: PlayDeps): PlaySc
       );
     },
     destroy(): void {
+      window.removeEventListener("keydown", onKeyDown);
+      if (fxTimer !== null) {
+        clearTimeout(fxTimer);
+        fxTimer = null;
+      }
       hud.remove();
     },
   };

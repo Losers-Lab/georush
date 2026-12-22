@@ -141,15 +141,11 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
     const versus = state.config.mode === "versus";
     const timeout = (state.win?.reason ?? state.endReason) === "timeout";
     if (versus) {
-      const red = state.teamScores.red;
-      const blue = state.teamScores.blue;
-      if (red === blue) {
+      const winner = state.winnerTeam;
+      if (winner === null) {
         sfx.timesUp();
-      } else if (red > blue) {
-        launchConfetti(3200, RED_CONFETTI);
-        sfx.win();
       } else {
-        launchConfetti(3200, BLUE_CONFETTI);
+        launchConfetti(3200, winner === "red" ? RED_CONFETTI : BLUE_CONFETTI);
         sfx.win();
       }
     } else if (timeout) {
@@ -164,18 +160,42 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
     update(state: GameState): void {
       celebrate(state);
       const versus = state.config.mode === "versus";
-      const timeout = (state.win?.reason ?? state.endReason) === "timeout";
-      if (versus) {
-        const red = state.teamScores.red;
-        const blue = state.teamScores.blue;
-        if (red > blue) setText(title, "🔴 Red Team Wins!");
-        else if (blue > red) setText(title, "🔵 Blue Team Wins!");
-        else setText(title, "🤝 Tie Game!");
-        setText(sub, `${red} — ${blue}`);
-      }
+      const reason = state.win?.reason ?? state.endReason;
+      const timeout = reason === "timeout";
       const seconds = state.win?.seconds ?? state.elapsedSeconds;
       const clearedCount = state.win?.foundCount ?? state.foundCountAtEnd ?? state.foundIds.length;
-      if (!versus && timeout) {
+      const progress = state.raceProgress;
+      if (versus) {
+        // The relay decides the winner; the screen only narrates it.
+        const winner = state.winnerTeam;
+        if (winner === "red") setText(title, "🔴 Red Team Wins!");
+        else if (winner === "blue") setText(title, "🔵 Blue Team Wins!");
+        else setText(title, "🤝 Dead Heat!");
+        const accuracyOf = (s: { foundCount: number; misses: number }): number =>
+          s.foundCount + s.misses === 0
+            ? 0
+            : Math.round((s.foundCount / (s.foundCount + s.misses)) * 100);
+        if (progress) {
+          const red = progress.red;
+          const blue = progress.blue;
+          if (reason === "forfeit") {
+            setText(sub, `${winner === "red" ? "Blue" : "Red"} Team left the match.`);
+          } else if (timeout) {
+            setText(
+              sub,
+              `Time's up! Red ${red.foundCount}/${red.total} (${accuracyOf(red)}%) vs Blue ${blue.foundCount}/${blue.total} (${accuracyOf(blue)}%)`,
+            );
+          } else {
+            setText(
+              sub,
+              `Red ${red.foundCount}/${red.total} (${formatClock(seconds)}) · Blue ${blue.foundCount}/${blue.total}`,
+            );
+          }
+        }
+        setText(timeValue, formatClock(seconds));
+        const lbl = timeCell.querySelector(".label");
+        if (lbl) lbl.textContent = "Time";
+      } else if (timeout) {
         setText(timeValue, `${clearedCount}/${state.orderLength}`);
         const lbl = timeCell.querySelector(".label");
         if (lbl) lbl.textContent = "Cleared";
@@ -184,7 +204,7 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
         setText(timeValue, formatClock(seconds));
         const lbl = timeCell.querySelector(".label");
         if (lbl) lbl.textContent = "Time";
-        if (!versus && state.config.timer === "blitz") {
+        if (state.config.timer === "blitz") {
           setText(sub, `Blitz cleared with ⚡ ${state.remainingSeconds ?? 0}s to spare!`);
         }
       }
@@ -195,7 +215,8 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       );
       // Personal best: recorded once per victory from the relay-stamped time.
       // Blitz cleared stores under its own blitz key; timeouts never touch stopwatch bests.
-      if (!bestRecorded && state.win && state.packId) {
+      // Bests belong to solo/co-op runs; a versus race never writes them.
+      if (!bestRecorded && !versus && state.win && state.packId) {
         bestRecorded = true;
         const isBlitz = state.config.timer === "blitz";
         if (isBlitz) {
@@ -276,11 +297,13 @@ export function createVictoryScreen(container: HTMLElement, deps: VictoryDeps): 
       // Carry wheel: winning team only in 2v2+, hidden in 1v1 and ties.
       let wantTeam: string | null = null;
       if (versus) {
-        const red = state.teamScores.red;
-        const blue = state.teamScores.blue;
-        const winnerCount = red === blue ? 0 : (red > blue ? state.scoreboard.filter((r) => r.team === "red" && r.correct + r.misses > 0).length : state.scoreboard.filter((r) => r.team === "blue" && r.correct + r.misses > 0).length);
-        if (red !== blue && winnerCount >= 2) {
-          wantTeam = red > blue ? "red" : "blue";
+        // Crown a carrier only on a real 2v2+ winning side; never in 1v1 or ties.
+        const winner = state.winnerTeam;
+        const winnerCount = winner
+          ? state.scoreboard.filter((r) => r.team === winner && r.correct + r.misses > 0).length
+          : 0;
+        if (winner !== null && winnerCount >= 2) {
+          wantTeam = winner;
         }
       } else if (!solo) {
         wantTeam = "";

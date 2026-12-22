@@ -107,6 +107,9 @@ export class LocalConnection implements Connection {
       case "set-config":
         this.setConfig(message.config);
         break;
+      // Solo is always co-op: there is no split board to skip on.
+      case "skip":
+        break;
       case "blitz-timeout":
         this.resolveTimeoutIfDue();
         break;
