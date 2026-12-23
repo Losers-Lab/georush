@@ -13,6 +13,8 @@
     "verify:room:local": "node scripts/verify-room-local.mjs",
     "sim:dst": "node sim/dst/cli.ts",
     "sim:replay": "node sim/dst/cli.ts --replay",
+    "sim:diff": "node sim/dst/diff.ts",
+    "sim:diff:replay": "node sim/dst/diff.ts --replay",
     "sim:twins": "node sim/twins/harness.ts",
     "sim:holdouts": "node sim/holdouts/runner.ts",
     "sim:holdouts:smoke": "node sim/holdouts/runner.ts --dir sim/fixtures --strict",

@@ -837,8 +837,8 @@ def start_prepare_teams(+teams: List<&2, T.KVEntry<T.TeamId>>, +player_ids: List
 
 def start_timer_eff(dl_opt: Maybe<&2, T.Ts>) -> List<&2, T.RoomEffect>:
   match dl_opt:
-    case Some{dl}: T.EffScheduleTimer{T.BlitzTimeoutTimer{}, dl, True{}} <> Nil{}
-    case None{}: T.EffCancelTimer{T.BlitzTimeoutTimer{}} <> Nil{}
+    case Some{dl}: T.EffPersist{} <> T.EffScheduleTimer{T.BlitzTimeoutTimer{}, dl, True{}} <> Nil{}
+    case None{}: T.EffCancelTimer{T.BlitzTimeoutTimer{}} <> T.EffPersist{} <> Nil{}
 
 def handle_start_commit_emit(
   +next_state: T.RoomState,
@@ -851,7 +851,7 @@ def handle_start_commit_emit(
 ) -> T.ReduceResult:
   ef_timer = start_timer_eff(dl_opt)
   effects = List.append(&2, T.RoomEffect,
-    T.EffCancelTimer{T.PackVoteTimer{}} <> T.EffPersist{} <> Nil{},
+    T.EffCancelTimer{T.PackVoteTimer{}} <> Nil{},
     List.append(&2, T.RoomEffect, ef_timer, broadcast_snapshot_eff(next_state, now_ms, True{}, None{}) <> Nil{}))
   T.ReduceResult{
     next_state,
