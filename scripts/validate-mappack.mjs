@@ -7,6 +7,8 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { PACK_FEATURE_IDS } from "../shared/pack-feature-ids.ts";
+import { PACK_IDS } from "../shared/pack-manifest.ts";
 import { validateGeometryJoin, validatePack } from "./lib/mappack-contract.mjs";
 
 async function expandArgs(rawArgs) {
@@ -53,6 +55,22 @@ async function main() {
     if (violations.length === 0) {
       violations.push(...(await validateGeometryJoin(packPath, pack)));
     }
+    if (violations.length === 0) {
+      const expected = PACK_FEATURE_IDS[pack.packId];
+      const actual = pack.features.map((f) => f.id);
+      if (!expected) {
+        violations.push(
+          `shared/pack-feature-ids.ts is missing packId "${pack.packId}" (run node scripts/generate-pack-feature-ids.mjs)`,
+        );
+      } else if (
+        expected.length !== actual.length ||
+        expected.some((id, idx) => id !== actual[idx])
+      ) {
+        violations.push(
+          `shared/pack-feature-ids.ts is out of sync with ${pack.packId} features (run node scripts/generate-pack-feature-ids.mjs)`,
+        );
+      }
+    }
     if (violations.length > 0) {
       failed = true;
       console.error(`${packPath}: INVALID (${violations.length} violation${violations.length === 1 ? "" : "s"})`);
@@ -60,6 +78,20 @@ async function main() {
     } else {
       validatedFeatures += pack.features.length;
       console.log(`${packPath}: VALID — ${pack.features.length} features, packId "${pack.packId}"`);
+    }
+  }
+
+  if (packPaths.length >= PACK_IDS.length) {
+    const featureKeys = Object.keys(PACK_FEATURE_IDS);
+    const sortedFeatureKeys = [...featureKeys].sort();
+    const sortedManifestIds = [...PACK_IDS].sort();
+    if (JSON.stringify(featureKeys) !== JSON.stringify(sortedFeatureKeys)) {
+      console.error("shared/pack-feature-ids.ts keys are not sorted lexicographically");
+      failed = true;
+    }
+    if (JSON.stringify(sortedFeatureKeys) !== JSON.stringify(sortedManifestIds)) {
+      console.error("shared/pack-feature-ids.ts keys do not match shared/pack-manifest.ts PACK_IDS");
+      failed = true;
     }
   }
 

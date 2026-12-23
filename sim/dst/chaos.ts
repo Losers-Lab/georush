@@ -69,9 +69,14 @@ export class ChaosGenerator {
     return p;
   }
 
-  nextAction(
-    state: RoomState,
-  ): { command: RoomCommand; delayMs: number; duplicate: boolean; drop: boolean } {
+  nextAction(state: RoomState): {
+    command: RoomCommand;
+    delayMs: number;
+    duplicate: boolean;
+    drop: boolean;
+    burst?: readonly RoomCommand[];
+    exactAtMs?: number;
+  } {
     const roll = this.rng.nextFloat();
     const delayMs = Math.floor(this.rng.nextFloat() * 400);
     const duplicate = this.rng.nextFloat() < 0.08;
@@ -261,6 +266,73 @@ export class ChaosGenerator {
     }
 
     if (state.phase === "playing") {
+      // Dedicated simultaneous final-region race: when exactly 1 region remains
+      // and >= 2 seats are active, enqueue two distinct players' Guess/Verdict
+      // commands targeting the final region at the exact same timestamp, and
+      // occasionally pair with BlitzTimeout or VoteLobby at the same timestamp.
+      const remainingUnfound = state.order.length - state.found.length;
+      if (remainingUnfound === 1 && state.players.length >= 2 && roll < 0.55) {
+        const lastFeature =
+          state.order.find((id) => !state.found.includes(id)) ?? state.order[0]!;
+        const idxA = Math.floor(this.rng.nextFloat() * state.players.length);
+        let idxB = Math.floor(this.rng.nextFloat() * (state.players.length - 1));
+        if (idxB >= idxA) idxB += 1;
+        const pA = state.players[idxA]!;
+        const pB = state.players[idxB]!;
+
+        const firstCmd: RoomCommand = {
+          type: "Guess",
+          senderId: pA.id,
+          featureId: lastFeature,
+        };
+        const burst: RoomCommand[] = [
+          { type: "Guess", senderId: pB.id, featureId: lastFeature },
+          {
+            type: "Verdict",
+            senderId: hostId,
+            outcome: {
+              featureId: lastFeature,
+              byPlayer: pA.id,
+              correct: true,
+              remaining: 0,
+              lockoutMs: null,
+            },
+          },
+          {
+            type: "Verdict",
+            senderId: hostId,
+            outcome: {
+              featureId: lastFeature,
+              byPlayer: pB.id,
+              correct: true,
+              remaining: 0,
+              lockoutMs: null,
+            },
+          },
+        ];
+
+        let exactAtMs: number | undefined;
+        const pairRoll = this.rng.nextFloat();
+        if (pairRoll < 0.25 && state.deadlineAt !== null) {
+          burst.push({ type: "BlitzTimeout", roomId: null });
+          exactAtMs = state.deadlineAt;
+        } else if (pairRoll < 0.45) {
+          burst.push({ type: "VoteLobby", senderId: pB.id });
+          if (state.players.length === 2 && this.rng.nextFloat() < 0.5) {
+            burst.push({ type: "VoteLobby", senderId: pA.id });
+          }
+        }
+
+        return {
+          command: firstCmd,
+          delayMs,
+          duplicate: false,
+          drop: false,
+          burst,
+          ...(exactAtMs !== undefined ? { exactAtMs } : {}),
+        };
+      }
+
       const target =
         state.orderIndex !== null ? (state.order[state.orderIndex] ?? state.order[0]!) : state.order[0]!;
       if (roll < 0.36) {

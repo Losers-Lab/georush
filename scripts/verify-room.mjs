@@ -9,6 +9,8 @@
 //   Local dev:      ws://localhost:8787/api/room  (wrangler dev --var OPEN_ROOMS:true)
 //
 // Exits 0 only when every assertion holds.
+import { PACK_FEATURE_IDS } from "../shared/pack-feature-ids.ts";
+
 const BASE = process.argv[2] ?? "wss://georush.losers-lab.workers.dev/api/room";
 const ROOM = `${BASE}/open:VER234`;
 
@@ -40,7 +42,8 @@ await sleep(1500);
 {
   const stale = latest(alice.log)?.chosenPackId;
   if (typeof stale === "string") {
-    alice.ws.send(JSON.stringify({ t: "start", packId: stale, order: ["f1"] }));
+    const staleOrder = (PACK_FEATURE_IDS[stale] ?? ["AL"]).slice(0, 1);
+    alice.ws.send(JSON.stringify({ t: "start", packId: stale, order: staleOrder }));
     await sleep(800);
     alice.ws.send(JSON.stringify({ t: "vote-lobby" }));
     await sleep(800);
@@ -89,7 +92,8 @@ await sleep(1000);
 // nomination in a crowd where nobody else votes follows; only the relay's
 // own alarm may resolve it.
 const rolled = latest(alice.log)?.chosenPackId;
-alice.ws.send(JSON.stringify({ t: "start", packId: rolled, order: ["f1", "f2"] }));
+const rolledOrder = (PACK_FEATURE_IDS[rolled] ?? ["AL", "AD"]).slice(0, 2);
+alice.ws.send(JSON.stringify({ t: "start", packId: rolled, order: rolledOrder }));
 await sleep(600);
 alice.ws.send(JSON.stringify({ t: "vote-lobby" }));
 bob.ws.send(JSON.stringify({ t: "vote-lobby" }));
@@ -196,14 +200,15 @@ await sleep(600);
   check("balance-teams populates both sides", vals.includes("red") && vals.includes("blue"));
 }
 // Short blitz round: start with blitz 60s, verify deadline shifts on verdict.
-alice.ws.send(JSON.stringify({ t: "start", packId: "europe", order: ["f1", "f2"], config: { mode: "versus", timer: "blitz", timeLimitSec: 60 } }));
+const europeOrder = PACK_FEATURE_IDS["europe"].slice(0, 2);
+alice.ws.send(JSON.stringify({ t: "start", packId: "europe", order: europeOrder, config: { mode: "versus", timer: "blitz", timeLimitSec: 60 } }));
 await sleep(800);
 {
   const snap = latest(alice.log);
   check("blitz start sets deadlineAt", typeof snap?.deadlineAt === "number");
 }
 const d0 = latest(alice.log)?.deadlineAt;
-alice.ws.send(JSON.stringify({ t: "verdict", outcome: { featureId: "f1", byPlayer: "vrAlice", correct: true, remaining: 1 } }));
+alice.ws.send(JSON.stringify({ t: "verdict", outcome: { featureId: europeOrder[0], byPlayer: "vrAlice", correct: true, remaining: 1 } }));
 await sleep(800);
 {
   const v = alice.log.filter((m) => m.t === "verdict").at(-1)?.outcome;

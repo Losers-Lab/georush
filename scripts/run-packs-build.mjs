@@ -37,6 +37,8 @@ for (const builder of builders) {
   run(builder);
 }
 
+run("generate-pack-feature-ids.mjs");
+
 const manifests = readdirSync(PACKS_DIR)
   .filter((name) => name.endsWith(".mappack.json"))
   .sort()

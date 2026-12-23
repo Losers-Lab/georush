@@ -13,7 +13,7 @@
       "message": {
         "t": "start",
         "packId": "continents",
-        "order": ["af", "eu"],
+        "order": ["AF", "EU"],
         "config": { "mode": "coop", "timer": "stopwatch", "hints": true }
       }
     },
@@ -22,7 +22,7 @@
       "playerId": "alice",
       "message": {
         "t": "verdict",
-        "outcome": { "featureId": "af", "byPlayer": "alice", "correct": true, "remaining": 1 }
+        "outcome": { "featureId": "AF", "byPlayer": "alice", "correct": true, "remaining": 1 }
       }
     },
     {
@@ -35,7 +35,7 @@
       "playerId": "alice",
       "message": {
         "t": "verdict",
-        "outcome": { "featureId": "eu", "byPlayer": "bob", "correct": true, "remaining": 0 }
+        "outcome": { "featureId": "EU", "byPlayer": "bob", "correct": true, "remaining": 0 }
       }
     },
     {

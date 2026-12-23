@@ -75,7 +75,7 @@ export function ensureTeamsPopulated(
 
 export function balanceTeams(
   playerIds: readonly string[],
-  random: () => number = Math.random,
+  random: () => number,
 ): Record<string, TeamId> {
   const shuffled = [...playerIds];
   for (let i = shuffled.length - 1; i > 0; i--) {

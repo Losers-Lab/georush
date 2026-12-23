@@ -9,6 +9,7 @@ import {
   type RoomEffect,
   type RoomState,
 } from "../../shared/core/index.ts";
+import { PACK_FEATURE_IDS } from "../../shared/pack-feature-ids.ts";
 import { PACK_IDS } from "../../shared/pack-manifest.ts";
 import {
   CLOSE_HELLO_TIMEOUT,
@@ -96,7 +97,7 @@ export class GameRoom extends DurableObject<Env> {
     this.now = opts?.now ?? (() => Date.now());
     this.initialRngSeed = opts?.initialRngSeed;
     this.core = opts?.core ?? tsGameCore;
-    this.packFeatureIds = opts?.packFeatureIds ?? null;
+    this.packFeatureIds = opts?.packFeatureIds === undefined ? PACK_FEATURE_IDS : opts.packFeatureIds;
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(
         JSON.stringify(PING_MESSAGE),

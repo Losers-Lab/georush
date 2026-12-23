@@ -131,8 +131,16 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
   for (let i = 0; i < maxSteps; i++) {
     const action = chaos.nextAction(state);
     if (!action.drop) {
-      const targetAt = clock.nowMs + action.delayMs;
+      const targetAt =
+        action.exactAtMs !== undefined
+          ? Math.max(clock.nowMs, action.exactAtMs)
+          : clock.nowMs + action.delayMs;
       clock.enqueue(targetAt, action.command, "cmd");
+      if (action.burst) {
+        for (const extra of action.burst) {
+          clock.enqueue(targetAt, extra, "race");
+        }
+      }
       if (action.duplicate) {
         const dupOffset = 1 + Math.floor(simRng.nextFloat() * 50);
         clock.enqueue(targetAt + dupOffset, action.command, "dup");

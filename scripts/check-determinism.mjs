@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 /**
  * Static determinism & opaque-boundary gate for shared/core/.
- * 1. Fails if any file under shared/core/ imports forbidden host/runtime modules
- *    or references non-deterministic clocks, RNG, timers, or I/O globals.
- * 2. Fails if any file in worker/src/, client/src/, sim/, or tests/ imports
+ * 1. Fails if any file under shared/core/ (or any shared/ file imported at
+ *    runtime by shared/core/) imports forbidden host/runtime modules or
+ *    references non-deterministic clocks, RNG, timers, eval/Function,
+ *    queueMicrotask, or I/O globals.
+ * 2. Rejects runtime (non-type) imports from shared/ outside shared/core/
+ *    unless that file is explicitly scanned by scanCoreFile.
+ * 3. Fails if any file in worker/src/, client/src/, sim/, or tests/ imports
  *    internal modules under shared/core/ other than index.ts or contract.ts.
  */
 import fs from "node:fs";
@@ -20,6 +24,11 @@ const SHARED_DIR = path.join(ROOT, "shared");
 const ALLOWED_PUBLIC_CORE_ENTRIES = new Set([
   path.join(CORE_DIR, "index.ts"),
   path.join(CORE_DIR, "contract.ts"),
+]);
+// Shared modules outside shared/core/ that core is allowed to import at runtime
+// because they are explicitly scanned by scanCoreFile below.
+const SCANNED_SHARED_FILES = new Set([
+  path.join(SHARED_DIR, "roundConfig.ts"),
 ]);
 const CALLER_DIRS = ["worker/src", "client/src", "sim", "tests"];
 
@@ -50,6 +59,9 @@ const FORBIDDEN_MEMBER_ACCESS = [
   ["globalThis", "fetch"],
   ["globalThis", "crypto"],
   ["globalThis", "WebSocket"],
+  ["globalThis", "eval"],
+  ["globalThis", "Function"],
+  ["globalThis", "queueMicrotask"],
 ];
 
 const FORBIDDEN_IDENTIFIERS = new Set([
@@ -60,6 +72,15 @@ const FORBIDDEN_IDENTIFIERS = new Set([
   "clearInterval",
   "fetch",
   "WebSocket",
+  "eval",
+  "Function",
+  "queueMicrotask",
+]);
+
+const FORBIDDEN_BARE_RUNTIME_IDENTIFIERS = new Set([
+  "WebSocket",
+  "eval",
+  "queueMicrotask",
 ]);
 
 function walkFiles(dir) {
@@ -69,7 +90,11 @@ function walkFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       results.push(...walkFiles(full));
-    } else if (/\.(ts|mts|js|mjs)$/.test(entry.name) && !entry.name.endsWith(".d.ts") && !entry.name.endsWith(".d.mts")) {
+    } else if (
+      /\.(ts|mts|js|mjs)$/.test(entry.name) &&
+      !entry.name.endsWith(".d.ts") &&
+      !entry.name.endsWith(".d.mts")
+    ) {
       results.push(full);
     }
   }
@@ -81,7 +106,38 @@ function lineAndCol(sourceFile, pos) {
   return `${line + 1}:${character + 1}`;
 }
 
-function checkCoreImportSpecifier(file, sourceFile, spec, node, violations) {
+function isTypeOnlyModuleDeclaration(node) {
+  if (ts.isImportDeclaration(node)) {
+    const clause = node.importClause;
+    if (!clause) return false;
+    if (clause.isTypeOnly) return true;
+    if (
+      !clause.name &&
+      clause.namedBindings &&
+      ts.isNamedImports(clause.namedBindings) &&
+      clause.namedBindings.elements.length > 0 &&
+      clause.namedBindings.elements.every((el) => el.isTypeOnly)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (ts.isExportDeclaration(node)) {
+    if (node.isTypeOnly) return true;
+    if (
+      node.exportClause &&
+      ts.isNamedExports(node.exportClause) &&
+      node.exportClause.elements.length > 0 &&
+      node.exportClause.elements.every((el) => el.isTypeOnly)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function checkCoreImportSpecifier(file, sourceFile, spec, node, isTypeOnly, violations) {
   const rel = path.relative(ROOT, file).replaceAll("\\", "/");
   if (
     spec.startsWith("node:") ||
@@ -98,8 +154,29 @@ function checkCoreImportSpecifier(file, sourceFile, spec, node, violations) {
       violations.push(
         `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} import escapes shared/: "${spec}"`,
       );
+      return;
+    }
+    if (!isTypeOnly && !resolved.startsWith(CORE_DIR + path.sep)) {
+      const normalized = resolved.endsWith(".ts") ? resolved : `${resolved}.ts`;
+      if (!SCANNED_SHARED_FILES.has(normalized)) {
+        violations.push(
+          `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} runtime import from unscanned shared/ file "${spec}" (must be type-only or added to SCANNED_SHARED_FILES)`,
+        );
+      }
     }
   }
+}
+
+function isPropertyOrTypeName(node) {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (ts.isTypeReferenceNode(parent) && parent.typeName === node) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+  if (ts.isPropertySignature(parent) && parent.name === node) return true;
+  if (ts.isMethodDeclaration(parent) && parent.name === node) return true;
+  if (ts.isMethodSignature(parent) && parent.name === node) return true;
+  return false;
 }
 
 function scanCoreFile(file) {
@@ -120,7 +197,14 @@ function scanCoreFile(file) {
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
-      checkCoreImportSpecifier(file, sourceFile, node.moduleSpecifier.text, node, violations);
+      checkCoreImportSpecifier(
+        file,
+        sourceFile,
+        node.moduleSpecifier.text,
+        node,
+        isTypeOnlyModuleDeclaration(node),
+        violations,
+      );
     }
 
     if (
@@ -129,7 +213,7 @@ function scanCoreFile(file) {
       node.arguments[0] &&
       ts.isStringLiteral(node.arguments[0])
     ) {
-      checkCoreImportSpecifier(file, sourceFile, node.arguments[0].text, node, violations);
+      checkCoreImportSpecifier(file, sourceFile, node.arguments[0].text, node, false, violations);
     }
 
     if (ts.isPropertyAccessExpression(node)) {
@@ -144,9 +228,13 @@ function scanCoreFile(file) {
       }
     }
 
-    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Date") {
+    if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "Date" || node.expression.text === "Function")
+    ) {
       violations.push(
-        `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} forbidden "new Date(...)"`,
+        `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} forbidden "new ${node.expression.text}(...)"`,
       );
     }
 
@@ -161,11 +249,12 @@ function scanCoreFile(file) {
 
     if (
       ts.isIdentifier(node) &&
-      node.text === "WebSocket" &&
-      !(ts.isTypeReferenceNode(node.parent) && node.parent.typeName === node)
+      FORBIDDEN_BARE_RUNTIME_IDENTIFIERS.has(node.text) &&
+      !isPropertyOrTypeName(node) &&
+      !(ts.isCallExpression(node.parent) && node.parent.expression === node)
     ) {
       violations.push(
-        `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} forbidden runtime reference "WebSocket"`,
+        `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} forbidden runtime reference "${node.text}"`,
       );
     }
 
@@ -220,7 +309,7 @@ if (!fs.existsSync(CORE_DIR)) {
   process.exit(1);
 }
 
-const coreFiles = walkFiles(CORE_DIR);
+const coreFiles = [...walkFiles(CORE_DIR), ...[...SCANNED_SHARED_FILES].sort()];
 const callerFiles = CALLER_DIRS.flatMap((d) => walkFiles(path.join(ROOT, d)));
 const allViolations = [];
 for (const file of coreFiles) {
@@ -239,5 +328,5 @@ if (allViolations.length > 0) {
 }
 
 console.log(
-  `check:determinism passed (${coreFiles.length} core files, ${callerFiles.length} caller files scanned)`,
+  `check:determinism passed (${coreFiles.length} core/shared files, ${callerFiles.length} caller files scanned)`,
 );
