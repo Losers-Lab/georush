@@ -138,13 +138,24 @@ check(
 // Namespace split: a fabricated Discord instance id must never admit. The
 // upgrade completes before the worker closes it, so the signal is the CLOSE
 // code — resolving on "open" would race and always lose.
-const intruder = new WebSocket(`${BASE}/fake-instance-xyz?player=vrMallory`);
+// Local dev runs without DISCORD_BOT_TOKEN (where verifyInstance intentionally
+// fails open), so on localhost without VERIFY_REQUIRE_BOT_TOKEN=1 we exercise
+// the 4004 door rejection using a malformed room code instead; sim:twins
+// covers the Discord 404 -> 4004 path deterministically.
+const isLocalTarget = /^wss?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(BASE);
+const requireBotToken = process.env.VERIFY_REQUIRE_BOT_TOKEN === "1";
+const intruderPath = isLocalTarget && !requireBotToken ? "open:BAD!" : "fake-instance-xyz";
+const intruderLabel =
+  isLocalTarget && !requireBotToken
+    ? "malformed room code is refused at the door"
+    : "fake instance id is refused at the door";
+const intruder = new WebSocket(`${BASE}/${intruderPath}?player=vrMallory`);
 const intruderClose = await new Promise((resolve) => {
   intruder.addEventListener("close", (event) => resolve(`${event.code} ${event.reason}`));
   setTimeout(() => resolve("timeout"), 8000);
 });
 check(
-  "fake instance id is refused at the door",
+  intruderLabel,
   intruderClose.startsWith("4004"),
   `got "${intruderClose}"`,
 );

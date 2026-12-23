@@ -43,8 +43,8 @@ type GraphQLResponse = {
   errors?: { message: string }[];
 };
 
-function monthStart(now: Date): string {
-  return now.toISOString().slice(0, 10);
+function monthStart(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
 }
 
 export class CloudflareRoomLimit implements RoomLimitSource {
@@ -55,17 +55,18 @@ export class CloudflareRoomLimit implements RoomLimitSource {
   constructor(
     private readonly env: Pick<Env, "LIMITS_KV" | "CF_ACCOUNT_ID" | "CF_API_TOKEN">,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   async limit(): Promise<number | null> {
-    if (Date.now() < this.cacheExpiresAt) {
+    if (this.now() < this.cacheExpiresAt) {
       return this.cached;
     }
     // Collapse concurrent callers onto one refresh; admissions burst at room
     // creation and every player in a launching voice channel arrives at once.
     this.inflight ??= this.resolve().then((value) => {
       this.cached = value;
-      this.cacheExpiresAt = Date.now() + CACHE_TTL_MS;
+      this.cacheExpiresAt = this.now() + CACHE_TTL_MS;
       this.inflight = null;
       return value;
     });
@@ -90,7 +91,13 @@ export class CloudflareRoomLimit implements RoomLimitSource {
     if (!kv) {
       return null;
     }
-    const raw = await kv.get(LIMITS_KV_KEY);
+    let raw: string | null;
+    try {
+      raw = await kv.get(LIMITS_KV_KEY);
+    } catch {
+      // Transient KV errors/timeouts fall through to plan detection.
+      return null;
+    }
     if (!raw) {
       return null;
     }
@@ -152,7 +159,7 @@ export class CloudflareRoomLimit implements RoomLimitSource {
         viewer {
           accounts(filter: { accountTag: "${accountId}" }) {
             durableObjectsInvocationsAdaptiveGroups(
-              filter: { date_geq: "${monthStart(new Date())}" }
+              filter: { date_geq: "${monthStart(this.now())}" }
               limit: 1
             ) {
               sum { requests }

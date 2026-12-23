@@ -33,3 +33,8 @@ dist-ssr
 
 # Wrangler local dev state
 .wrangler
+
+# DST failure traces, holdout trajectories, and dry-run build outputs
+sim/failures/
+sim/trajectories/
+worker/.dry-run/

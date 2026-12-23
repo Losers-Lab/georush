@@ -25,11 +25,18 @@ const HEARTBEAT_COALESCE_MS = 5 * 60_000;
 
 export class RoomBroker extends DurableObject<Env> {
   private readonly limits: RoomLimitSource;
+  private readonly now: () => number;
   private loaded: Promise<Map<string, RoomRecord>> | null = null;
 
-  constructor(ctx: DurableObjectState, env: Env, limits?: RoomLimitSource) {
+  constructor(
+    ctx: DurableObjectState,
+    env: Env,
+    limits?: RoomLimitSource,
+    opts?: { now?: () => number },
+  ) {
     super(ctx, env);
-    this.limits = limits ?? new CloudflareRoomLimit(env);
+    this.now = opts?.now ?? (() => Date.now());
+    this.limits = limits ?? new CloudflareRoomLimit(env, fetch, this.now);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -51,11 +58,12 @@ export class RoomBroker extends DurableObject<Env> {
     } else if (url.pathname === "/heartbeat") {
       const rooms = await this.registry();
       const record = rooms.get(roomId);
+      const now = this.now();
       // Every occupied room beats on the same interval; coalescing beats
       // inside half that window collapses N rooms' rewrites of the one
       // registry blob without ever letting a live record age toward the TTL.
-      if (record && Date.now() - record.lastSeen > HEARTBEAT_COALESCE_MS) {
-        record.lastSeen = Date.now();
+      if (record && now - record.lastSeen > HEARTBEAT_COALESCE_MS) {
+        record.lastSeen = now;
         await this.persist(rooms);
       }
       result = { ok: true };
@@ -68,29 +76,29 @@ export class RoomBroker extends DurableObject<Env> {
   private async admit(roomId: string): Promise<AdmitResult> {
     const rooms = await this.registry();
     const existing = rooms.get(roomId);
+    const now = this.now();
     if (existing) {
       // Capacity gates NEW rooms only: joiners of a live room always pass.
       // Same coalescing as /heartbeat — a join burst must not rewrite the
       // registry once per joiner.
-      if (Date.now() - existing.lastSeen > HEARTBEAT_COALESCE_MS) {
-        existing.lastSeen = Date.now();
+      if (now - existing.lastSeen > HEARTBEAT_COALESCE_MS) {
+        existing.lastSeen = now;
         await this.persist(rooms);
       }
       return { ok: true };
     }
 
-    this.sweep(rooms);
+    this.sweep(rooms, now);
     const limit = await this.limits.limit();
     if (limit !== null && rooms.size >= limit) {
       return { ok: false, reason: "capacity" };
     }
-    rooms.set(roomId, { createdAt: Date.now(), lastSeen: Date.now() });
+    rooms.set(roomId, { createdAt: now, lastSeen: now });
     await this.persist(rooms);
     return { ok: true };
   }
 
-  private sweep(rooms: Map<string, RoomRecord>): void {
-    const now = Date.now();
+  private sweep(rooms: Map<string, RoomRecord>, now: number): void {
     for (const [roomId, record] of rooms) {
       if (now - record.lastSeen > ROOM_TTL_MS) {
         rooms.delete(roomId);
