@@ -412,7 +412,7 @@ export async function createWorkerTwinEnv(opts: {
       `https://georush.test/api/room/${encodeURIComponent(roomId)}?player=${encodeURIComponent(playerId)}`,
       { headers: { upgrade: "websocket" } },
     );
-    const response = (await workerMod.default.fetch(req, env as never)) as Response & {
+    const response = (await workerMod.default.fetch(req as never, env as never)) as Response & {
       webSocket?: TwinWebSocket;
     };
     const clientWs = response.webSocket ?? null;

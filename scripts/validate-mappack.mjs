@@ -5,11 +5,32 @@
 // can never ship as a blank map.
 // Usage: node scripts/validate-mappack.mjs <pack.json> [more.json ...]
 
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { validateGeometryJoin, validatePack } from "./lib/mappack-contract.mjs";
 
+async function expandArgs(rawArgs) {
+  const expanded = [];
+  for (const arg of rawArgs) {
+    if (!arg.includes("*")) {
+      expanded.push(arg);
+      continue;
+    }
+    const dir = path.dirname(arg);
+    const pattern = path.basename(arg);
+    const regex = new RegExp(
+      "^" + pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*") + "$",
+    );
+    const entries = (await readdir(dir)).filter((name) => regex.test(name)).sort();
+    for (const name of entries) {
+      expanded.push(path.join(dir, name));
+    }
+  }
+  return expanded;
+}
+
 async function main() {
-  const packPaths = process.argv.slice(2);
+  const packPaths = await expandArgs(process.argv.slice(2));
   if (packPaths.length === 0) {
     console.error("Usage: node scripts/validate-mappack.mjs <pack.json> [more.json ...]");
     process.exitCode = 1;
