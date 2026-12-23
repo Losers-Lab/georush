@@ -52,11 +52,19 @@ export class CloudflareRoomLimit implements RoomLimitSource {
   private cacheExpiresAt = 0;
   private inflight: Promise<number | null> | null = null;
 
+  private readonly env: Pick<Env, "LIMITS_KV" | "CF_ACCOUNT_ID" | "CF_API_TOKEN">;
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
+
   constructor(
-    private readonly env: Pick<Env, "LIMITS_KV" | "CF_ACCOUNT_ID" | "CF_API_TOKEN">,
-    private readonly fetchImpl: typeof fetch = fetch,
-    private readonly now: () => number = () => Date.now(),
-  ) {}
+    env: Pick<Env, "LIMITS_KV" | "CF_ACCOUNT_ID" | "CF_API_TOKEN">,
+    fetchImpl: typeof fetch = fetch,
+    now: () => number = () => Date.now(),
+  ) {
+    this.env = env;
+    this.fetchImpl = fetchImpl;
+    this.now = now;
+  }
 
   async limit(): Promise<number | null> {
     if (this.now() < this.cacheExpiresAt) {
