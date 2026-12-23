@@ -34,15 +34,20 @@ RUN curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-ini
     | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0 --no-modify-path \
  && lean --version
 
-# Prebuild the BendTT kernel binary during docker build so `bend <file> --verdict`
-# runs fast without recompiling Lean on every invocation.
+# Prebuild the BendTT kernel binary during docker build, then copy it to a
+# world-readable/executable path and set ENV BENDTT so non-root CI (`--user uid:gid`)
+# can invoke `bend --verdict` without recompiling Lean or touching /root/.bend.
 RUN printf 'import Base\ndef id(x: U32) -> U32:\n  x\n' > /tmp/smoke.bend \
  && lean --version \
  && bend /tmp/smoke.bend --verdict \
- && echo "=== LOCATE BENDTT ===" \
- && find /opt/bend /root /tmp -maxdepth 6 -name '*bendtt*' 2>/dev/null \
+ && BENDTT_BIN="$(find /root/.bend/bendtt -maxdepth 3 -type f -name bendtt | head -n 1)" \
+ && test -n "${BENDTT_BIN}" \
+ && cp "${BENDTT_BIN}" /opt/bend/bendtt \
+ && chmod a+rx /opt/bend/bendtt \
  && rm -f /tmp/smoke.bend \
  && chmod -R a+rX /opt/bend /opt/elan
+
+ENV BENDTT=/opt/bend/bendtt
 
 WORKDIR /workspace
 CMD ["bend", "version"]

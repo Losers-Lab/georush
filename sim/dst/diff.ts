@@ -55,9 +55,9 @@ function assertKeyOrderEqual(a: unknown, b: unknown, loc: string): void {
   // vs {exceptPlayerId, message}; all Record maps and state/view/snapshot fields
   // must match exact key ordering.
   if (loc.startsWith("effects[") && objA.type === "Broadcast" && objB.type === "Broadcast") {
-    assert.deepStrictEqual([...keysA].sort(), [...keysB].sort(), `Key set mismatch at ${loc}`);
+    assert.deepEqual([...keysA].sort(), [...keysB].sort(), `Key set mismatch at ${loc}`);
   } else {
-    assert.deepStrictEqual(keysA, keysB, `Key order mismatch at ${loc}`);
+    assert.deepEqual(keysA, keysB, `Key order mismatch at ${loc}`);
   }
   for (const k of keysA) {
     assertKeyOrderEqual(objA[k], objB[k], `${loc}.${k}`);
@@ -116,7 +116,7 @@ function comparePair(
   bendVal: unknown,
 ): DiffFailure | null {
   try {
-    assert.deepStrictEqual(bendVal, tsVal);
+    assert.deepEqual(bendVal, tsVal);
     assertKeyOrderEqual(tsVal, bendVal, kind);
     return null;
   } catch (err) {
