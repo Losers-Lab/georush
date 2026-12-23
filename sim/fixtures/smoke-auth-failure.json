@@ -1,0 +1,12 @@
+{
+  "id": "smoke-auth-failure",
+  "title": "Discord OAuth failure handling smoke",
+  "seed": 7,
+  "roomId": "open:AUF234",
+  "satisfactionCriterion": "When Discord authorization is cancelled or OAuth returns an expired-code error, the trajectory records explicit auth errors rather than crashing or hanging, and a guest fallback join into an open room still succeeds cleanly.",
+  "steps": [
+    { "type": "discord-auth", "fault": "cancelled-auth" },
+    { "type": "discord-auth", "fault": "expired-code", "oauthFault": "expired-code" },
+    { "type": "join", "playerId": "guest-1", "name": "Guest" }
+  ]
+}

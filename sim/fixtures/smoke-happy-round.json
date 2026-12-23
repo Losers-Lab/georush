@@ -1,0 +1,47 @@
+{
+  "id": "smoke-happy-round",
+  "title": "Two-player co-op smoke round",
+  "seed": 42,
+  "roomId": "open:SMK234",
+  "satisfactionCriterion": "Both players join the same room, Alice starts a 2-region continents round, both regions are answered correctly in order, and the room finishes in the victory phase with reason='cleared', foundCount=2, and zero invariant violations.",
+  "steps": [
+    { "type": "join", "playerId": "alice", "name": "Alice" },
+    { "type": "join", "playerId": "bob", "name": "Bob" },
+    {
+      "type": "send",
+      "playerId": "alice",
+      "message": {
+        "t": "start",
+        "packId": "continents",
+        "order": ["af", "eu"],
+        "config": { "mode": "coop", "timer": "stopwatch", "hints": true }
+      }
+    },
+    {
+      "type": "send",
+      "playerId": "alice",
+      "message": {
+        "t": "verdict",
+        "outcome": { "featureId": "af", "byPlayer": "alice", "correct": true, "remaining": 1 }
+      }
+    },
+    {
+      "type": "send",
+      "playerId": "alice",
+      "message": { "t": "advance", "index": 1 }
+    },
+    {
+      "type": "send",
+      "playerId": "alice",
+      "message": {
+        "t": "verdict",
+        "outcome": { "featureId": "eu", "byPlayer": "bob", "correct": true, "remaining": 0 }
+      }
+    },
+    {
+      "type": "send",
+      "playerId": "alice",
+      "message": { "t": "win", "seconds": 5, "guesses": 2 }
+    }
+  ]
+}

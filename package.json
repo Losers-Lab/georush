@@ -13,6 +13,8 @@
     "sim:dst": "node sim/dst/cli.ts",
     "sim:replay": "node sim/dst/cli.ts --replay",
     "sim:twins": "node sim/twins/harness.ts",
+    "sim:holdouts": "node sim/holdouts/runner.ts",
+    "sim:holdouts:smoke": "node sim/holdouts/runner.ts --dir sim/fixtures --strict",
     "deploy": "npm --prefix client run build && npx --prefix worker wrangler deploy --config worker/wrangler.jsonc && node scripts/post-patch-notes.mjs",
     "deploy:dev": "npm --prefix client run build && npx --prefix worker wrangler deploy --config worker/wrangler.jsonc --env dev",
     "packs:build": "node scripts/run-packs-build.mjs",
