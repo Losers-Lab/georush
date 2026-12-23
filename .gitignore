@@ -37,4 +37,5 @@ dist-ssr
 # DST failure traces, holdout trajectories, and dry-run build outputs
 sim/failures/
 sim/trajectories/
+.dry-run/
 worker/.dry-run/
