@@ -3,6 +3,7 @@
  * External callers (`worker/`, `client/`, `sim/`, `tests/`) must import only
  * from `shared/core/index.ts` (or types from `shared/core/contract.ts`).
  */
+import { bendGameCore } from "./bend.ts";
 import {
   decodePersistedState,
   decodeSnapshot,
@@ -47,6 +48,8 @@ export type {
   UIPlayerRow,
   UIState,
 } from "./contract.ts";
+
+export { bendGameCore };
 
 export const tsGameCore: GameCore = {
   initialState,

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, exp/dst-factory]
+    branches: [main, exp/dst-factory, exp/bend-core]
   pull_request:
 
 jobs:
@@ -17,9 +17,30 @@ jobs:
           cache-dependency-path: |
             client/package-lock.json
             worker/package-lock.json
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Bend 2 image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/bend.Dockerfile
+          target: bend
+          tags: georush-bend:latest
+          load: true
+          cache-from: type=gha,scope=bend
+          cache-to: type=gha,scope=bend,mode=max
+      - name: Build Bend 2 + Lean v4.34.0 verdict image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/bend.Dockerfile
+          target: bend-verdict
+          tags: georush-bend-verdict:latest
+          load: true
+          cache-from: type=gha,scope=bend-verdict
+          cache-to: type=gha,scope=bend-verdict,mode=max
       - name: Install dependencies
         run: |
           npm --prefix client install --no-audit --no-fund
           npm --prefix worker install --no-audit --no-fund
-      - name: Unified verification gate
+      - name: Unified verification gate (includes bend:build, bend:verify, sim:diff)
         run: npm run verify:all

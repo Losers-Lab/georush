@@ -21,6 +21,8 @@ const ts = require("../client/node_modules/typescript");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_DIR = path.join(ROOT, "shared", "core");
 const SHARED_DIR = path.join(ROOT, "shared");
+const BEND_DIR = path.join(ROOT, "bend-core");
+const BEND_DIST_FILE = path.join(BEND_DIR, "dist", "core.mjs");
 const ALLOWED_PUBLIC_CORE_ENTRIES = new Set([
   path.join(CORE_DIR, "index.ts"),
   path.join(CORE_DIR, "contract.ts"),
@@ -150,6 +152,9 @@ function checkCoreImportSpecifier(file, sourceFile, spec, node, isTypeOnly, viol
   }
   if (spec.startsWith(".")) {
     const resolved = path.resolve(path.dirname(file), spec);
+    if (resolved === BEND_DIST_FILE && file === path.join(CORE_DIR, "bend.ts")) {
+      return;
+    }
     if (!resolved.startsWith(SHARED_DIR + path.sep) && resolved !== SHARED_DIR) {
       violations.push(
         `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} import escapes shared/: "${spec}"`,
@@ -309,11 +314,55 @@ if (!fs.existsSync(CORE_DIR)) {
   process.exit(1);
 }
 
+function walkBendFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "dist") continue;
+      results.push(...walkBendFiles(full));
+    } else if (entry.name.endsWith(".bend")) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+function scanBendFile(file) {
+  const rel = path.relative(ROOT, file).replaceAll("\\", "/");
+  const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+  const violations = [];
+  const rules = [
+    { re: /@unsafe\b/, msg: 'forbidden "@unsafe"' },
+    { re: /\bforeign\b/, msg: 'forbidden "foreign"' },
+    { re: /\bArray\.fork\b/, msg: 'forbidden "Array.fork"' },
+    { re: /\bArray\.join\b/, msg: 'forbidden "Array.join"' },
+    { re: /\bIO\b/, msg: 'forbidden "IO"' },
+    { re: /\?TODO\b/, msg: 'forbidden proof hole "?TODO"' },
+    { re: /(?:^|[\s(:=,])(\?[A-Za-z_][A-Za-z0-9_]*|\?)(?=$|[\s),:])/, msg: 'forbidden proof hole "?"' },
+  ];
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = lines[i].replace(/#.*$/, "");
+    if (!stripped.trim()) continue;
+    for (const rule of rules) {
+      if (rule.re.test(stripped)) {
+        violations.push(`${rel}:${i + 1} ${rule.msg}`);
+      }
+    }
+  }
+  return violations;
+}
+
 const coreFiles = [...walkFiles(CORE_DIR), ...[...SCANNED_SHARED_FILES].sort()];
+const bendFiles = walkBendFiles(BEND_DIR);
 const callerFiles = CALLER_DIRS.flatMap((d) => walkFiles(path.join(ROOT, d)));
 const allViolations = [];
 for (const file of coreFiles) {
   allViolations.push(...scanCoreFile(file));
+}
+for (const file of bendFiles) {
+  allViolations.push(...scanBendFile(file));
 }
 for (const file of callerFiles) {
   allViolations.push(...scanCallerBoundary(file));
@@ -328,5 +377,5 @@ if (allViolations.length > 0) {
 }
 
 console.log(
-  `check:determinism passed (${coreFiles.length} core/shared files, ${callerFiles.length} caller files scanned)`,
+  `check:determinism passed (${coreFiles.length} core/shared files, ${bendFiles.length} bend files, ${callerFiles.length} caller files scanned)`,
 );

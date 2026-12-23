@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   ALARM_INTERVAL_MS,
   MAX_PARTICIPANTS,
-  tsGameCore,
+  bendGameCore,
   type CoreRoundConfigPatch,
   type GameCore,
   type RoomCommand,
@@ -96,7 +96,7 @@ export class GameRoom extends DurableObject<Env> {
     this.roomId = ctx.id.name ?? ctx.id.toString();
     this.now = opts?.now ?? (() => Date.now());
     this.initialRngSeed = opts?.initialRngSeed;
-    this.core = opts?.core ?? tsGameCore;
+    this.core = opts?.core ?? bendGameCore;
     this.packFeatureIds = opts?.packFeatureIds === undefined ? PACK_FEATURE_IDS : opts.packFeatureIds;
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(

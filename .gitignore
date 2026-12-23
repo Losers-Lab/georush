@@ -39,3 +39,6 @@ sim/failures/
 sim/trajectories/
 .dry-run/
 worker/.dry-run/
+
+# Compiled Bend 2 ESM output
+bend-core/dist/

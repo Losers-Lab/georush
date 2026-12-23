@@ -1,5 +1,5 @@
 import {
-  tsGameCore,
+  bendGameCore,
   type CoreRoundConfigPatch,
   type GameCore,
   type RoomCommand,
@@ -42,7 +42,7 @@ export class LocalConnection implements Connection {
   private closed = false;
   private blitzTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(handlers: ConnectionHandlers, name: string, core: GameCore = tsGameCore) {
+  constructor(handlers: ConnectionHandlers, name: string, core: GameCore = bendGameCore) {
     this.handlers = handlers;
     this.playerId = crypto.randomUUID();
     this.core = core;
