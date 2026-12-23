@@ -1,44 +1,42 @@
 /**
- * Pure decision core of the GameRoom alarm's ghost-seat sweep, kept out of
- * the DO so it can be unit-tested without a runtime. A "ghost" is a seat
- * whose socket vanished without a deliverable close frame; left alone it
- * holds the roster cap forever.
+ * Internal plain-data ghost-seat sweep planner for shared/core/.
+ * Uses only plain arrays and objects (zero Map, Set, or undefined).
  */
-export type SweepPlayer = { id: string; lastSeenAt?: number };
+import type { StoredPlayer } from "./contract.ts";
 
-export type GhostSweepPlan = {
-  /** Seats to evict, in roster order. */
-  ghosts: string[];
-  /**
-   * Fresh liveness stamps (playerId → timestamp) to apply. Throttled by the
-   * caller's stamp interval so extra alarms stay write-free; unstamped
-   * legacy seats are stamped so they age in instead of vanishing outright.
-   */
-  stamps: Map<string, number>;
+export type GhostStamp = {
+  readonly playerId: string;
+  readonly atMs: number;
 };
 
-export function planGhostSweep(
-  players: readonly SweepPlayer[],
-  liveIds: ReadonlySet<string>,
-  now: number,
+export type GhostSweepPlan = {
+  readonly ghosts: readonly string[];
+  readonly stamps: readonly GhostStamp[];
+};
+
+export function planGhostSweepPure(
+  players: readonly StoredPlayer[],
+  liveIds: readonly string[],
+  nowMs: number,
   graceMs: number,
   stampIntervalMs: number,
 ): GhostSweepPlan {
   const ghosts: string[] = [];
-  const stamps = new Map<string, number>();
+  const stamps: GhostStamp[] = [];
   for (const player of players) {
-    const lastSeen = player.lastSeenAt ?? now;
+    const isLive = liveIds.includes(player.id);
+    const lastSeen = player.lastSeenAt !== null ? player.lastSeenAt : nowMs;
     // Decided BEFORE any restamp: refreshing a dead seat's clock must never
     // postpone its own eviction past the threshold.
-    if (!liveIds.has(player.id) && now - lastSeen > graceMs) {
+    if (!isLive && nowMs - lastSeen > graceMs) {
       ghosts.push(player.id);
       continue;
     }
     if (
-      (liveIds.has(player.id) || player.lastSeenAt === undefined) &&
-      (player.lastSeenAt === undefined || now - player.lastSeenAt > stampIntervalMs)
+      (isLive || player.lastSeenAt === null) &&
+      (player.lastSeenAt === null || nowMs - player.lastSeenAt > stampIntervalMs)
     ) {
-      stamps.set(player.id, now);
+      stamps.push({ playerId: player.id, atMs: nowMs });
     }
   }
   return { ghosts, stamps };

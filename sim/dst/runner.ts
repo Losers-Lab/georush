@@ -1,19 +1,21 @@
 /**
- * Deterministic Simulation Testing (DST) runner for GeoRush's pure core.
- * Executes a single seed deterministically against VirtualClock + reduce(),
- * checking every invariant after every single step.
+ * Deterministic Simulation Testing (DST) runner for GeoRush's opaque GameCore.
+ * Enforces deepFreeze() on every returned state and spot-checks plain JSON
+ * boundary round-trips on step 1 and every 25th step.
  */
 import {
-  createInitialRoomState,
-  createRng,
-  reduce,
+  tsGameCore,
+  type CoreEnv,
   type RoomCommand,
   type RoomState,
   type TimerId,
 } from "../../shared/core/index.ts";
+import { PACK_IDS } from "../../shared/pack-manifest.ts";
+import { assertPlainJsonBoundary, deepFreeze } from "./boundary.ts";
 import { ChaosGenerator } from "./chaos.ts";
 import { VirtualClock } from "./clock.ts";
 import { checkInvariants, checkLiveness, type InvariantViolation } from "./invariants.ts";
+import { createSimRng } from "./prng.ts";
 
 export type TraceStep = {
   step: number;
@@ -60,30 +62,44 @@ function activeTimerIds(clock: VirtualClock<unknown>): Set<TimerId> {
 
 export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
   const maxSteps = opts.steps ?? 160;
-  const rng = createRng(seed);
+  const simRng = createSimRng(seed);
   const clock = new VirtualClock<RoomCommand | "timer">(1_700_000_000_000);
   const chaos = new ChaosGenerator(seed, opts.packFeatureIds, { maxPlayers: opts.maxPlayers });
   const trace: TraceStep[] = [];
 
-  let state = createInitialRoomState();
+  let state = deepFreeze(tsGameCore.initialState(seed));
   let stepsExecuted = 0;
 
   const execCommand = (command: RoomCommand): InvariantViolation | null => {
     stepsExecuted += 1;
     const prev = state;
-    const result = reduce(prev, command, {
+    const env: CoreEnv = {
       nowMs: clock.nowMs,
-      rng,
+      validPackIds: PACK_IDS,
       packFeatureIds: opts.packFeatureIds,
-    });
-    state = result.state;
+    };
+    const result = tsGameCore.reduce(prev, command, env);
+    state = deepFreeze(result.state);
+
+    // Cheap boundary enforcement: deepFreeze runs every step; JSON round-trip spot-checks every 25th step.
+    if (stepsExecuted === 1 || stepsExecuted % 25 === 0) {
+      assertPlainJsonBoundary(command, `command@${stepsExecuted}`);
+      assertPlainJsonBoundary(env, `env@${stepsExecuted}`);
+      assertPlainJsonBoundary(result.state, `state@${stepsExecuted}`);
+      assertPlainJsonBoundary(result.events, `events@${stepsExecuted}`);
+      assertPlainJsonBoundary(result.effects, `effects@${stepsExecuted}`);
+      assertPlainJsonBoundary(
+        tsGameCore.view(result.state, result.state.hostId, clock.nowMs),
+        `uiState@${stepsExecuted}`,
+      );
+    }
 
     for (const effect of result.effects) {
-      if (effect.type === "schedule-timer") {
-        clock.schedule(effect.id, effect.atMs, "timer", effect.soonestOnly ?? false);
-      } else if (effect.type === "cancel-timer") {
+      if (effect.type === "ScheduleTimer") {
+        clock.schedule(effect.id, effect.atMs, "timer", effect.soonestOnly);
+      } else if (effect.type === "CancelTimer") {
         clock.cancel(effect.id);
-      } else if (effect.type === "teardown") {
+      } else if (effect.type === "Teardown") {
         clock.cancel("pack-vote");
         clock.cancel("blitz-timeout");
         clock.cancel("maintenance");
@@ -118,12 +134,11 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
       const targetAt = clock.nowMs + action.delayMs;
       clock.enqueue(targetAt, action.command, "cmd");
       if (action.duplicate) {
-        const dupOffset = 1 + Math.floor(rng.nextFloat() * 50);
+        const dupOffset = 1 + Math.floor(simRng.nextFloat() * 50);
         clock.enqueue(targetAt + dupOffset, action.command, "dup");
       }
     }
 
-    // Deliver the next scheduled event (either a timer or a command, whichever is earliest).
     const nextEvt = clock.next();
     if (!nextEvt) {
       continue;
@@ -131,8 +146,10 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
     const cmd: RoomCommand =
       nextEvt.payload === "timer"
         ? {
-            type: "timer-fired",
+            type: "TimerFired",
+            timerId: isTimerId(nextEvt.id) ? nextEvt.id : null,
             livePlayerIds: state.players.map((p) => p.id),
+            roomId: null,
           }
         : nextEvt.payload;
     const violation = execCommand(cmd);
@@ -149,21 +166,21 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
     }
   }
 
-  // Drain any remaining queued messages/timers so pending deadlines settle.
   let drainGuard = 0;
   while (clock.size > 0 && drainGuard < 64) {
     drainGuard += 1;
     const nextEvt = clock.next();
     if (!nextEvt) break;
-    // Skip endlessly repeating maintenance alarms once idle.
     if (nextEvt.id === "maintenance" && nextEvt.atMs > clock.nowMs + 2 * 60 * 60_000) {
       break;
     }
     const cmd: RoomCommand =
       nextEvt.payload === "timer"
         ? {
-            type: "timer-fired",
+            type: "TimerFired",
+            timerId: isTimerId(nextEvt.id) ? nextEvt.id : null,
             livePlayerIds: state.players.map((p) => p.id),
+            roomId: null,
           }
         : nextEvt.payload;
     const violation = execCommand(cmd);
@@ -183,7 +200,7 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
     }
   }
 
-  const livenessViolation = checkLiveness(state, clock.nowMs, seed, opts.packFeatureIds);
+  const livenessViolation = checkLiveness(state, clock.nowMs, opts.packFeatureIds);
   if (livenessViolation) {
     return {
       seed,
@@ -207,32 +224,28 @@ export function runSeed(seed: number, opts: RunSeedOptions): RunSeedResult {
   };
 }
 
-/**
- * Replays an explicit command trace deterministically (used by the shrinker).
- */
 export function replayTrace(
   seed: number,
   steps: readonly { nowMs: number; command: RoomCommand }[],
   packFeatureIds: Readonly<Record<string, readonly string[]>>,
 ): InvariantViolation | null {
-  const rng = createRng(seed);
   const scheduled = new Set<TimerId>();
-  let state = createInitialRoomState();
+  let state = deepFreeze(tsGameCore.initialState(seed));
 
   for (const s of steps) {
     const prev = state;
-    const result = reduce(prev, s.command, {
+    const result = tsGameCore.reduce(prev, s.command, {
       nowMs: s.nowMs,
-      rng,
+      validPackIds: PACK_IDS,
       packFeatureIds,
     });
-    state = result.state;
+    state = deepFreeze(result.state);
     for (const effect of result.effects) {
-      if (effect.type === "schedule-timer") {
+      if (effect.type === "ScheduleTimer") {
         scheduled.add(effect.id);
-      } else if (effect.type === "cancel-timer") {
+      } else if (effect.type === "CancelTimer") {
         scheduled.delete(effect.id);
-      } else if (effect.type === "teardown") {
+      } else if (effect.type === "Teardown") {
         scheduled.clear();
       }
     }

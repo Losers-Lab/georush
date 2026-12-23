@@ -19,7 +19,7 @@
 
 ## Verification Architecture (No-Human-in-the-Loop Gradient)
 
-1. **Pure deterministic core:** `shared/core/` (`reduce`, `view`, `encodeSnapshot`/`decodeSnapshot`, `encodePersistedState`/`decodePersistedState`, `rng`, `ghostSweep`). Zero host I/O, clocks, RNG, or timers. Enforced by `npm run check:determinism`.
+1. **Pure deterministic core (swappable boundary):** `shared/core/` exposes a single opaque `GameCore` interface (`tsGameCore`) from `shared/core/index.ts` with types in `shared/core/contract.ts`. Plain JSON-serializable values only (explicit `null`, PascalCase `type` tags, data-only `rngState` in `RoomState`, sorted record keys). Zero host I/O, clocks, callbacks, `Map`/`Set`, or timers. Enforced by `npm run check:determinism` (also rejects caller imports into internal `shared/core/*` files).
 2. **Deterministic Simulation Testing (DST):** `sim/dst/` fuzzes `shared/core/` with virtual clock, seeded PRNG, network/player chaos, shrinking, and single-seed replay (`npm run sim:dst -- --seeds 10000`, `npm run sim:replay -- --seed <N>`).
 3. **Digital Twin Universe (DTU):** `sim/twins/` runs the **real** `worker/src/index.ts`, `GameRoom`, `RoomBroker`, `CloudflareRoomLimit`, `exchangeCode`, and `verifyInstance` against deterministic Cloudflare DO/`LIMITS_KV` and Discord SDK/OAuth twins (`npm run sim:twins`).
 4. **Holdout Scenario Runner & Judge:** `sim/holdouts/` executes hidden external scenarios from `GEORUSH_HOLDOUT_DIR` (default `../georush-holdouts`) and writes trajectories to `sim/trajectories/` (gitignored). Only 2 minimal public smoke fixtures live in `sim/fixtures/`.

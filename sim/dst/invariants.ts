@@ -4,13 +4,7 @@
  */
 import { deepStrictEqual } from "node:assert";
 import {
-  createRng,
-  decodePersistedState,
-  decodeSnapshot,
-  encodePersistedState,
-  encodeSnapshot,
-  reduce,
-  view,
+  tsGameCore,
   type RoomCommand,
   type RoomState,
   type TimerId,
@@ -283,19 +277,19 @@ export function checkInvariants(
       };
     }
     if (
-      ctx.command.type === "advance" &&
+      ctx.command.type === "Advance" &&
       next.orderIndex !== prev.orderIndex &&
       next.found.includes(next.order[next.orderIndex]!)
     ) {
       return {
         invariant: "INV-4",
-        message: `advance moved orderIndex=${next.orderIndex} onto already-found feature "${next.order[next.orderIndex]}"`,
+        message: `Advance moved orderIndex=${next.orderIndex} onto already-found feature "${next.order[next.orderIndex]}"`,
       };
     }
   }
 
   // --- INV-6: Phase field invariants ---
-  const snap = encodeSnapshot(next, ctx.nowMs, true);
+  const snap = tsGameCore.encodeSnapshot(next, ctx.nowMs, true);
   if (next.phase !== "playing") {
     if (next.orderIndex !== null || snap.target !== null || next.deadlineAt !== null) {
       return {
@@ -343,7 +337,7 @@ export function checkInvariants(
   }
 
   // --- INV-6: Pure view projection bounds ---
-  const ui = view(next, next.hostId, ctx.nowMs);
+  const ui = tsGameCore.view(next, next.hostId, ctx.nowMs);
   if (!Number.isInteger(ui.stats.accuracyBps) || ui.stats.accuracyBps < 0 || ui.stats.accuracyBps > 10_000) {
     return {
       invariant: "INV-6",
@@ -360,7 +354,10 @@ export function checkInvariants(
   }
 
   // --- INV-5: Snapshot & persistence round-trip ---
-  const persistedRoundTrip = decodePersistedState(encodePersistedState(next));
+  const persistedRoundTrip = tsGameCore.decodePersistedState(
+    tsGameCore.encodePersistedState(next),
+    next.rngState,
+  );
   const persistedDiff = isDeepEqual(persistedRoundTrip, next);
   if (persistedDiff !== null) {
     return {
@@ -368,7 +365,11 @@ export function checkInvariants(
       message: `persisted state round-trip mismatch: ${persistedDiff}`,
     };
   }
-  const snapRoundTrip = encodeSnapshot(decodeSnapshot(snap), ctx.nowMs, true);
+  const snapRoundTrip = tsGameCore.encodeSnapshot(
+    tsGameCore.decodeSnapshot(snap, [], next.rngState),
+    ctx.nowMs,
+    true,
+  );
   const snapDiff = isDeepEqual(snapRoundTrip, snap);
   if (snapDiff !== null) {
     return {
@@ -387,23 +388,26 @@ export function checkInvariants(
 export function checkLiveness(
   initialState: RoomState,
   nowMs: number,
-  seed: number,
   packFeatureIds: Readonly<Record<string, readonly string[]>>,
 ): InvariantViolation | null {
   if (initialState.players.length === 0) {
     return null;
   }
-  const rng = createRng(seed ^ 0x9e3779b9);
   let state = initialState;
   let t = nowMs;
   const maxSteps = state.order.length * 2 + 12;
 
   if (state.phase === "lobby" && state.packVoteDeadline !== null && state.chosenPackId === null) {
     t = Math.max(t, state.packVoteDeadline);
-    const res = reduce(
+    const res = tsGameCore.reduce(
       state,
-      { type: "timer-fired", livePlayerIds: state.players.map((p) => p.id) },
-      { nowMs: t, rng, packFeatureIds },
+      {
+        type: "TimerFired",
+        timerId: "pack-vote",
+        livePlayerIds: state.players.map((p) => p.id),
+        roomId: null,
+      },
+      { nowMs: t, validPackIds: PACK_IDS, packFeatureIds },
     );
     state = res.state;
     if (state.chosenPackId === null) {
@@ -425,10 +429,10 @@ export function checkLiveness(
         };
       }
       if (state.found.length >= state.order.length) {
-        state = reduce(
+        state = tsGameCore.reduce(
           state,
-          { type: "win", senderId: hostId, seconds: 10, guesses: state.order.length },
-          { nowMs: t + 100, rng, packFeatureIds },
+          { type: "Win", senderId: hostId, seconds: 10, guesses: state.order.length, roomId: null },
+          { nowMs: t + 100, validPackIds: PACK_IDS, packFeatureIds },
         ).state;
         t += 100;
         continue;
@@ -442,22 +446,28 @@ export function checkLiveness(
       }
       const fid = state.order[unfoundIdx]!;
       t += 100;
-      state = reduce(
+      state = tsGameCore.reduce(
         state,
         {
-          type: "verdict",
+          type: "Verdict",
           senderId: hostId,
-          outcome: { featureId: fid, byPlayer: hostId, correct: true, remaining: state.order.length - state.found.length - 1 },
+          outcome: {
+            featureId: fid,
+            byPlayer: hostId,
+            correct: true,
+            remaining: state.order.length - state.found.length - 1,
+            lockoutMs: null,
+          },
         },
-        { nowMs: t, rng, packFeatureIds },
+        { nowMs: t, validPackIds: PACK_IDS, packFeatureIds },
       ).state;
       if (state.phase === "playing" && state.found.length < state.order.length) {
         const nextIdx = state.order.findIndex((f) => !state.found.includes(f));
         if (nextIdx > (state.orderIndex ?? -1)) {
-          state = reduce(
+          state = tsGameCore.reduce(
             state,
-            { type: "advance", senderId: hostId, index: nextIdx },
-            { nowMs: t + 10, rng, packFeatureIds },
+            { type: "Advance", senderId: hostId, index: nextIdx },
+            { nowMs: t + 10, validPackIds: PACK_IDS, packFeatureIds },
           ).state;
           t += 10;
         }

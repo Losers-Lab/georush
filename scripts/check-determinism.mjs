@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Static determinism gate for shared/core/.
- * Fails if any file under shared/core/ imports forbidden host/runtime modules
- * or references non-deterministic clocks, RNG, timers, or I/O globals.
+ * Static determinism & opaque-boundary gate for shared/core/.
+ * 1. Fails if any file under shared/core/ imports forbidden host/runtime modules
+ *    or references non-deterministic clocks, RNG, timers, or I/O globals.
+ * 2. Fails if any file in worker/src/, client/src/, sim/, or tests/ imports
+ *    internal modules under shared/core/ other than index.ts or contract.ts.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +17,11 @@ const ts = require("../client/node_modules/typescript");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_DIR = path.join(ROOT, "shared", "core");
 const SHARED_DIR = path.join(ROOT, "shared");
+const ALLOWED_PUBLIC_CORE_ENTRIES = new Set([
+  path.join(CORE_DIR, "index.ts"),
+  path.join(CORE_DIR, "contract.ts"),
+]);
+const CALLER_DIRS = ["worker/src", "client/src", "sim", "tests"];
 
 const FORBIDDEN_MODULES = new Set([
   "fs",
@@ -56,12 +63,13 @@ const FORBIDDEN_IDENTIFIERS = new Set([
 ]);
 
 function walkFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       results.push(...walkFiles(full));
-    } else if (/\.(ts|mts|js|mjs)$/.test(entry.name)) {
+    } else if (/\.(ts|mts|js|mjs)$/.test(entry.name) && !entry.name.endsWith(".d.ts") && !entry.name.endsWith(".d.mts")) {
       results.push(full);
     }
   }
@@ -73,7 +81,7 @@ function lineAndCol(sourceFile, pos) {
   return `${line + 1}:${character + 1}`;
 }
 
-function checkImportSpecifier(file, sourceFile, spec, node, violations) {
+function checkCoreImportSpecifier(file, sourceFile, spec, node, violations) {
   const rel = path.relative(ROOT, file).replaceAll("\\", "/");
   if (
     spec.startsWith("node:") ||
@@ -94,7 +102,7 @@ function checkImportSpecifier(file, sourceFile, spec, node, violations) {
   }
 }
 
-function scanFile(file) {
+function scanCoreFile(file) {
   const text = fs.readFileSync(file, "utf8");
   const rel = path.relative(ROOT, file).replaceAll("\\", "/");
   const sourceFile = ts.createSourceFile(
@@ -112,7 +120,7 @@ function scanFile(file) {
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
-      checkImportSpecifier(file, sourceFile, node.moduleSpecifier.text, node, violations);
+      checkCoreImportSpecifier(file, sourceFile, node.moduleSpecifier.text, node, violations);
     }
 
     if (
@@ -121,7 +129,7 @@ function scanFile(file) {
       node.arguments[0] &&
       ts.isStringLiteral(node.arguments[0])
     ) {
-      checkImportSpecifier(file, sourceFile, node.arguments[0].text, node, violations);
+      checkCoreImportSpecifier(file, sourceFile, node.arguments[0].text, node, violations);
     }
 
     if (ts.isPropertyAccessExpression(node)) {
@@ -168,23 +176,68 @@ function scanFile(file) {
   return violations;
 }
 
+function scanCallerBoundary(file) {
+  const text = fs.readFileSync(file, "utf8");
+  const rel = path.relative(ROOT, file).replaceAll("\\", "/");
+  const sourceFile = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.ES2022,
+    true,
+    file.endsWith(".ts") || file.endsWith(".mts") ? ts.ScriptKind.TS : ts.ScriptKind.JS,
+  );
+  const violations = [];
+
+  function checkSpec(spec, node) {
+    if (!spec.startsWith(".")) return;
+    const resolved = path.resolve(path.dirname(file), spec);
+    if (resolved.startsWith(CORE_DIR + path.sep)) {
+      if (!ALLOWED_PUBLIC_CORE_ENTRIES.has(resolved)) {
+        violations.push(
+          `${rel}:${lineAndCol(sourceFile, node.getStart(sourceFile))} imports internal shared/core module "${spec}" (use shared/core/index.ts or contract.ts)`,
+        );
+      }
+    }
+  }
+
+  function visit(node) {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      checkSpec(node.moduleSpecifier.text, node);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return violations;
+}
+
 if (!fs.existsSync(CORE_DIR)) {
   console.error(`Missing core directory: ${CORE_DIR}`);
   process.exit(1);
 }
 
-const files = walkFiles(CORE_DIR);
+const coreFiles = walkFiles(CORE_DIR);
+const callerFiles = CALLER_DIRS.flatMap((d) => walkFiles(path.join(ROOT, d)));
 const allViolations = [];
-for (const file of files) {
-  allViolations.push(...scanFile(file));
+for (const file of coreFiles) {
+  allViolations.push(...scanCoreFile(file));
+}
+for (const file of callerFiles) {
+  allViolations.push(...scanCallerBoundary(file));
 }
 
 if (allViolations.length > 0) {
-  console.error("Determinism check FAILED:\n");
+  console.error("Determinism / boundary check FAILED:\n");
   for (const v of allViolations) {
     console.error(`  ✖ ${v}`);
   }
   process.exit(1);
 }
 
-console.log(`check:determinism passed (${files.length} files scanned in shared/core/)`);
+console.log(
+  `check:determinism passed (${coreFiles.length} core files, ${callerFiles.length} caller files scanned)`,
+);

@@ -2,7 +2,7 @@
  * In-memory behavioral Digital Twin for Cloudflare Durable Objects & LIMITS_KV.
  * Runs the real GameRoom, RoomBroker, and Worker fetch handler on VirtualClock.
  */
-import type { Rng } from "../../shared/core/index.ts";
+import type { GameCore } from "../../shared/core/index.ts";
 import { VirtualClock } from "../dst/clock.ts";
 import {
   TwinWebSocketRequestResponsePair,
@@ -363,7 +363,8 @@ export type WorkerTwinEnv = {
 
 export async function createWorkerTwinEnv(opts: {
   clock: VirtualClock;
-  rng: Rng;
+  initialRngSeed: number;
+  core?: GameCore;
   openRooms?: string;
   discordBotToken?: string;
   discordClientId?: string;
@@ -393,8 +394,9 @@ export async function createWorkerTwinEnv(opts: {
   const rooms = new TwinDurableObjectNamespace("room", opts.clock, (state) => {
     return new workerMod.GameRoom(state as never, env as never, {
       now: () => opts.clock.nowMs,
-      rng: opts.rng,
-      packFeatureIds: opts.packFeatureIds,
+      initialRngSeed: opts.initialRngSeed,
+      core: opts.core,
+      packFeatureIds: opts.packFeatureIds ?? null,
     }) as unknown as AttachedDoInstance;
   });
 

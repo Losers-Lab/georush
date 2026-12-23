@@ -2,10 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import {
   ALARM_INTERVAL_MS,
   MAX_PARTICIPANTS,
-  createInitialRoomState,
-  decodePersistedState,
-  reduce,
-  type Rng,
+  tsGameCore,
+  type CoreRoundConfigPatch,
+  type GameCore,
   type RoomCommand,
   type RoomEffect,
   type RoomState,
@@ -42,29 +41,47 @@ type SocketAttachment = { playerId: string };
 
 export type GameRoomOptions = {
   now?: () => number;
-  rng?: Rng;
-  packFeatureIds?: Readonly<Record<string, readonly string[]>>;
+  initialRngSeed?: number;
+  core?: GameCore;
+  packFeatureIds?: Readonly<Record<string, readonly string[]>> | null;
 };
 
-function createCryptoRng(): Rng {
-  const nextUint32 = (): number => crypto.getRandomValues(new Uint32Array(1))[0]!;
+function randomUint32(): number {
+  return crypto.getRandomValues(new Uint32Array(1))[0]!;
+}
+
+function parseConfigPatch(raw: unknown): CoreRoundConfigPatch | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const src = raw as Record<string, unknown>;
   return {
-    nextUint32,
-    nextFloat: () => nextUint32() / 4294967296,
+    mode: typeof src.mode === "string" ? src.mode : null,
+    timer: typeof src.timer === "string" ? src.timer : null,
+    timeLimitSec:
+      typeof src.timeLimitSec === "number" && Number.isFinite(src.timeLimitSec)
+        ? src.timeLimitSec
+        : null,
+    hints: typeof src.hints === "boolean" ? src.hints : null,
+    strikes:
+      typeof src.strikes === "number" && Number.isFinite(src.strikes) ? src.strikes : null,
+    clearStrikes: src.strikes === null,
+    modifier: typeof src.modifier === "string" ? src.modifier : null,
   };
 }
 
 /**
- * Thin Cloudflare Durable Object shell around the pure deterministic core
- * (`shared/core/`). Owns WebSocket hibernation, ping/pong auto-response,
- * hello timeout, burst limiting, live 60fps cursor relay, storage, alarms,
- * and broker heartbeats.
+ * Thin Cloudflare Durable Object shell around the single opaque `GameCore`
+ * entrypoint (`shared/core/index.ts`). Owns WebSocket hibernation, ping/pong
+ * auto-response, hello timeout, burst limiting, live 60fps cursor relay,
+ * untrusted wire-frame validation, storage, alarms, and broker heartbeats.
  */
 export class GameRoom extends DurableObject<Env> {
   private readonly roomId: string;
   private readonly now: () => number;
-  private readonly rng: Rng;
-  private readonly packFeatureIds: Readonly<Record<string, readonly string[]>> | undefined;
+  private readonly initialRngSeed: number | undefined;
+  private readonly core: GameCore;
+  private readonly packFeatureIds: Readonly<Record<string, readonly string[]>> | null;
   private room: RoomState | null = null;
   private brokerBeatAt: number | undefined = undefined;
   private sockets = new Map<string, WebSocket>();
@@ -77,11 +94,9 @@ export class GameRoom extends DurableObject<Env> {
     super(ctx, env);
     this.roomId = ctx.id.name ?? ctx.id.toString();
     this.now = opts?.now ?? (() => Date.now());
-    this.rng = opts?.rng ?? createCryptoRng();
-    this.packFeatureIds = opts?.packFeatureIds;
-    // Answered by the runtime while hibernating, so keepalives never wake us.
-    // Built from the shared frames — a client-side rename would otherwise
-    // silently turn every keepalive into a billable wake-up.
+    this.initialRngSeed = opts?.initialRngSeed;
+    this.core = opts?.core ?? tsGameCore;
+    this.packFeatureIds = opts?.packFeatureIds ?? null;
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(
         JSON.stringify(PING_MESSAGE),
@@ -96,7 +111,8 @@ export class GameRoom extends DurableObject<Env> {
     }
     await this.ensureReady();
     if (this.room === null) {
-      this.room = createInitialRoomState();
+      const seed = this.initialRngSeed ?? randomUint32();
+      this.room = this.core.initialState(seed);
       await this.persist();
     }
 
@@ -112,8 +128,6 @@ export class GameRoom extends DurableObject<Env> {
     server.serializeAttachment({ playerId } satisfies SocketAttachment);
     this.ctx.acceptWebSocket(server, [`player:${playerId}`, `room:${this.roomId}`]);
     this.pending.set(server, this.now());
-    // Enforce the hello deadline on its own schedule: waiting out the full
-    // heartbeat cadence would let a hello-less socket linger ~10 minutes.
     await this.armSoonestAlarm(HELLO_TIMEOUT_MS);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -145,10 +159,10 @@ export class GameRoom extends DurableObject<Env> {
       this.pending.delete(ws);
       this.sockets.set(playerId, ws);
       await this.dispatch({
-        type: "join",
+        type: "Join",
         playerId,
-        name: message.name,
-        avatar: message.avatar,
+        name: typeof message.name === "string" ? message.name : "",
+        avatar: typeof message.avatar === "string" ? message.avatar : null,
         roomId: this.roomId,
       });
       return;
@@ -169,48 +183,123 @@ export class GameRoom extends DurableObject<Env> {
 
     switch (message.t) {
       case "guess":
-        await this.dispatch({ type: "guess", senderId: playerId, featureId: message.featureId });
+        if (typeof message.featureId !== "string") {
+          this.sendTo(ws, { t: "rejected", reason: "invalid guess" });
+          break;
+        }
+        await this.dispatch({ type: "Guess", senderId: playerId, featureId: message.featureId });
         break;
-      case "start":
+      case "start": {
+        const rawConfig = (message as { config?: unknown }).config;
+        let configPatch: CoreRoundConfigPatch | null = null;
+        if (rawConfig !== undefined) {
+          configPatch = parseConfigPatch(rawConfig);
+          if (configPatch === null) {
+            this.sendTo(ws, { t: "rejected", reason: "invalid config" });
+            break;
+          }
+        }
+        if (
+          typeof message.packId !== "string" ||
+          !Array.isArray(message.order) ||
+          message.order.some((id) => typeof id !== "string")
+        ) {
+          this.sendTo(ws, { t: "rejected", reason: "invalid start" });
+          break;
+        }
         await this.dispatch({
-          type: "start",
+          type: "Start",
           senderId: playerId,
           packId: message.packId,
           order: message.order,
-          hints: message.hints,
-          config: (message as { config?: unknown }).config,
+          hints: typeof message.hints === "boolean" ? message.hints : null,
+          config: configPatch,
         });
         break;
-      case "set-config":
+      }
+      case "set-config": {
+        const configPatch = parseConfigPatch((message as { config?: unknown }).config);
+        if (configPatch === null) {
+          this.sendTo(ws, { t: "rejected", reason: "invalid config" });
+          break;
+        }
         await this.dispatch({
-          type: "set-config",
+          type: "SetConfig",
           senderId: playerId,
-          config: (message as { config: unknown }).config,
+          config: configPatch,
         });
         break;
-      case "set-team":
+      }
+      case "set-team": {
+        const rawTeam = (message as { team?: unknown }).team;
+        const rawTarget = (message as { targetPlayerId?: unknown }).targetPlayerId;
+        if (typeof rawTeam !== "string") {
+          this.sendTo(ws, { t: "rejected", reason: "invalid team" });
+          break;
+        }
         await this.dispatch({
-          type: "set-team",
+          type: "SetTeam",
           senderId: playerId,
-          team: (message as { team: unknown }).team,
-          targetPlayerId: (message as { targetPlayerId?: unknown }).targetPlayerId,
+          team: rawTeam,
+          targetPlayerId: typeof rawTarget === "string" ? rawTarget : null,
         });
         break;
+      }
       case "balance-teams":
-        await this.dispatch({ type: "balance-teams", senderId: playerId });
+        await this.dispatch({ type: "BalanceTeams", senderId: playerId });
         break;
       case "blitz-timeout":
-        await this.dispatch({ type: "blitz-timeout", roomId: this.roomId });
+        await this.dispatch({ type: "BlitzTimeout", roomId: this.roomId });
         break;
-      case "verdict":
-        await this.dispatch({ type: "verdict", senderId: playerId, outcome: message.outcome });
+      case "verdict": {
+        const rawOutcome = message.outcome as Record<string, unknown> | null | undefined;
+        if (
+          !rawOutcome ||
+          typeof rawOutcome.featureId !== "string" ||
+          typeof rawOutcome.byPlayer !== "string" ||
+          typeof rawOutcome.correct !== "boolean"
+        ) {
+          this.sendTo(ws, { t: "rejected", reason: "invalid verdict" });
+          break;
+        }
+        await this.dispatch({
+          type: "Verdict",
+          senderId: playerId,
+          outcome: {
+            featureId: rawOutcome.featureId,
+            byPlayer: rawOutcome.byPlayer,
+            correct: rawOutcome.correct,
+            remaining:
+              typeof rawOutcome.remaining === "number" && Number.isFinite(rawOutcome.remaining)
+                ? rawOutcome.remaining
+                : 0,
+            lockoutMs:
+              typeof rawOutcome.lockoutMs === "number" && Number.isFinite(rawOutcome.lockoutMs)
+                ? rawOutcome.lockoutMs
+                : null,
+          },
+        });
         break;
+      }
       case "advance":
-        await this.dispatch({ type: "advance", senderId: playerId, index: message.index });
+        if (typeof message.index !== "number" || !Number.isFinite(message.index)) {
+          this.sendTo(ws, { t: "rejected", reason: "invalid advance" });
+          break;
+        }
+        await this.dispatch({ type: "Advance", senderId: playerId, index: message.index });
         break;
       case "win":
+        if (
+          typeof message.seconds !== "number" ||
+          !Number.isFinite(message.seconds) ||
+          typeof message.guesses !== "number" ||
+          !Number.isFinite(message.guesses)
+        ) {
+          this.sendTo(ws, { t: "rejected", reason: "invalid win" });
+          break;
+        }
         await this.dispatch({
-          type: "win",
+          type: "Win",
           senderId: playerId,
           seconds: message.seconds,
           guesses: message.guesses,
@@ -218,32 +307,31 @@ export class GameRoom extends DurableObject<Env> {
         });
         break;
       case "lobby":
-        await this.dispatch({ type: "lobby", senderId: playerId });
+        await this.dispatch({ type: "Lobby", senderId: playerId });
         break;
       case "vote-lobby":
-        await this.dispatch({ type: "vote-lobby", senderId: playerId });
+        await this.dispatch({ type: "VoteLobby", senderId: playerId });
         break;
       case "pack-vote":
+        if (typeof message.packId !== "string") {
+          this.sendTo(ws, { t: "rejected", reason: "invalid pack vote" });
+          break;
+        }
         await this.dispatch({
-          type: "pack-vote",
+          type: "PackVote",
           senderId: playerId,
           packId: message.packId,
           roomId: this.roomId,
         });
         break;
       case "pack-vote-resolve":
-        await this.dispatch({ type: "pack-vote-resolve", roomId: this.roomId });
+        await this.dispatch({ type: "PackVoteResolve", roomId: this.roomId });
         break;
       default:
         this.sendTo(ws, { t: "rejected", reason: "unknown message" });
     }
   }
 
-  /**
-   * Sliding one-second bucket per seat. Cursors are floored well under the
-   * limit, so legitimate play never touches it — this only caps hostile
-   * floods of billable invocations.
-   */
   private exceedsMessageBudget(playerId: string): boolean {
     const now = this.now();
     let bucket = this.msgBuckets.get(playerId);
@@ -297,7 +385,6 @@ export class GameRoom extends DurableObject<Env> {
     const playerId = this.attachedPlayer(ws);
     this.pending.delete(ws);
     if (!playerId || this.sockets.get(playerId) !== ws) {
-      // A reconnect already took the player's seat; this is just the stale twin.
       return;
     }
     this.sockets.delete(playerId);
@@ -306,7 +393,7 @@ export class GameRoom extends DurableObject<Env> {
     if (!this.room) {
       return;
     }
-    await this.dispatch({ type: "leave", playerId, roomId: this.roomId });
+    await this.dispatch({ type: "Leave", playerId, roomId: this.roomId });
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -336,7 +423,8 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     await this.dispatch({
-      type: "timer-fired",
+      type: "TimerFired",
+      timerId: null,
       livePlayerIds,
       roomId: this.roomId,
     });
@@ -351,9 +439,8 @@ export class GameRoom extends DurableObject<Env> {
     if (!this.room) {
       return;
     }
-    const result = reduce(this.room, command, {
+    const result = this.core.reduce(this.room, command, {
       nowMs: this.now(),
-      rng: this.rng,
       validPackIds: PACK_IDS,
       packFeatureIds: this.packFeatureIds,
     });
@@ -364,35 +451,35 @@ export class GameRoom extends DurableObject<Env> {
   private async applyEffects(effects: readonly RoomEffect[]): Promise<void> {
     for (const effect of effects) {
       switch (effect.type) {
-        case "persist":
+        case "Persist":
           await this.persist();
           break;
-        case "teardown":
+        case "Teardown":
           await this.teardown();
           break;
-        case "send": {
+        case "Send": {
           const ws = this.sockets.get(effect.toPlayerId);
           if (ws) {
             this.sendTo(ws, effect.message);
           }
           break;
         }
-        case "broadcast": {
-          const except = effect.exceptPlayerId ? this.sockets.get(effect.exceptPlayerId) : undefined;
+        case "Broadcast": {
+          const except =
+            effect.exceptPlayerId !== null ? this.sockets.get(effect.exceptPlayerId) : undefined;
           this.broadcast(effect.message, except);
           break;
         }
-        case "schedule-timer":
+        case "ScheduleTimer":
           if (effect.soonestOnly) {
             await this.armSoonestAlarm(Math.max(0, effect.atMs - this.now()));
           } else {
             await this.ctx.storage.setAlarm(effect.atMs);
           }
           break;
-        case "cancel-timer":
-          // Cloudflare DOs share a single alarm slot; teardown() clears it when empty.
+        case "CancelTimer":
           break;
-        case "log":
+        case "Log":
           console.log(JSON.stringify({ event: effect.event, ...effect.data }));
           break;
       }
@@ -402,7 +489,10 @@ export class GameRoom extends DurableObject<Env> {
   private async ensureReady(): Promise<void> {
     this.ready ??= (async () => {
       const stored = (await this.ctx.storage.get<Record<string, unknown>>("room")) ?? null;
-      this.room = stored === null ? null : decodePersistedState(stored);
+      this.room =
+        stored === null
+          ? null
+          : this.core.decodePersistedState(stored, this.initialRngSeed ?? randomUint32());
       for (const ws of this.ctx.getWebSockets()) {
         const attached = ws.deserializeAttachment() as SocketAttachment | null;
         if (attached && typeof attached.playerId === "string") {
@@ -445,10 +535,6 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Arms an alarm `within` ms from now unless one already fires sooner.
-   * Never clobbers a nearer deadline (e.g. a nomination roll).
-   */
   private async armSoonestAlarm(within: number): Promise<void> {
     const deadline = this.now() + within;
     const existing = await this.ctx.storage.getAlarm();
@@ -477,8 +563,6 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async heartbeatBroker(): Promise<void> {
-    // Early alarms (hello deadlines, nomination rolls) must not multiply
-    // broker traffic: the TTL math assumes roughly one beat per interval.
     if (
       this.brokerBeatAt !== undefined &&
       this.now() - this.brokerBeatAt < ALARM_INTERVAL_MS * 0.75
@@ -486,8 +570,6 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     await this.brokerCall("heartbeat").catch(() => undefined);
-    // Deliberately unpersisted: losing the stamp to an eviction just buys
-    // one redundant beat, and saving it would cost a blob write every beat.
     if (this.room) {
       this.brokerBeatAt = this.now();
     }

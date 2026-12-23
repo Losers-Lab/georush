@@ -1,17 +1,14 @@
 /**
  * Adversarial multi-player workload & chaos fault generator for GeoRush DST.
- * Simulates 1-12+ players, valid + malicious commands, host drops, reconnects,
- * duplicate/stale verdicts, network latency, reordering, drops, and ghost timeouts.
+ * Emits strictly typed plain-JSON `RoomCommand` values with explicit `null` fields.
  */
 import {
   GHOST_GRACE_MS,
-  createRng,
-  seededShuffle,
-  type Rng,
   type RoomCommand,
   type RoomState,
 } from "../../shared/core/index.ts";
 import { PACK_IDS } from "../../shared/pack-manifest.ts";
+import { createSimRng, shuffleSim, type SimRng } from "./prng.ts";
 
 export type SimPlayer = {
   id: string;
@@ -25,7 +22,7 @@ export type ChaosOptions = {
 };
 
 export class ChaosGenerator {
-  private readonly rng: Rng;
+  private readonly rng: SimRng;
   private readonly packFeatureIds: Readonly<Record<string, readonly string[]>>;
   private readonly players: SimPlayer[] = [];
   private readonly maxPlayers: number;
@@ -37,7 +34,7 @@ export class ChaosGenerator {
     packFeatureIds: Readonly<Record<string, readonly string[]>>,
     opts?: ChaosOptions,
   ) {
-    this.rng = createRng(seed ^ 0x517cc1b7);
+    this.rng = createSimRng(seed ^ 0x517cc1b7);
     this.packFeatureIds = packFeatureIds;
     this.maxPlayers = opts?.maxPlayers ?? 12;
   }
@@ -62,7 +59,7 @@ export class ChaosGenerator {
     const features = this.packFeatureIds[packId] ?? ["f1", "f2", "f3"];
     const maxLen = Math.min(features.length, 6);
     const len = 1 + Math.floor(this.rng.nextFloat() * maxLen);
-    return seededShuffle(features, this.rng).slice(0, len);
+    return shuffleSim(features, this.rng).slice(0, len);
   }
 
   private addPlayer(): SimPlayer {
@@ -80,11 +77,10 @@ export class ChaosGenerator {
     const duplicate = this.rng.nextFloat() < 0.08;
     const drop = this.rng.nextFloat() < 0.03;
 
-    // Ensure at least one player joins early.
     if (state.players.length === 0) {
       const p = this.addPlayer();
       return {
-        command: { type: "join", playerId: p.id, name: p.name },
+        command: { type: "Join", playerId: p.id, name: p.name, avatar: null, roomId: null },
         delayMs: 0,
         duplicate: false,
         drop: false,
@@ -95,12 +91,11 @@ export class ChaosGenerator {
     const hostId = state.hostId ?? state.players[0]!.id;
     const anySeat = this.pick(state.players).id;
 
-    // 1. Joins & reconnects (same or new session ID).
     if (roll < 0.14) {
       if (this.players.length < this.maxPlayers && this.rng.nextFloat() < 0.65) {
         const p = this.addPlayer();
         return {
-          command: { type: "join", playerId: p.id, name: p.name },
+          command: { type: "Join", playerId: p.id, name: p.name, avatar: null, roomId: null },
           delayMs,
           duplicate,
           drop: false,
@@ -111,10 +106,11 @@ export class ChaosGenerator {
       returning.sessionSeq += 1;
       return {
         command: {
-          type: "join",
+          type: "Join",
           playerId: returning.id,
           name: `${returning.name}#${returning.sessionSeq}`,
           avatar: this.rng.nextFloat() < 0.2 ? "javascript:alert(1)" : "https://cdn.example/a.png",
+          roomId: null,
         },
         delayMs,
         duplicate,
@@ -122,16 +118,15 @@ export class ChaosGenerator {
       };
     }
 
-    // 2. Leaves / silent ghost disconnects.
     if (roll < 0.23 && connected.length > 0) {
       const victim = this.pick(connected);
       if (this.rng.nextFloat() < 0.35) {
-        // Silent disconnect (socket dropped without close frame -> ghost sweep must reclaim it).
         victim.status = "ghost";
         return {
           command: {
-            type: "reconcile-ghosts",
+            type: "ReconcileGhosts",
             livePlayerIds: this.liveIds(),
+            roomId: null,
           },
           delayMs: GHOST_GRACE_MS + 1_000,
           duplicate: false,
@@ -140,30 +135,28 @@ export class ChaosGenerator {
       }
       victim.status = "disconnected";
       return {
-        command: { type: "leave", playerId: victim.id },
+        command: { type: "Leave", playerId: victim.id, roomId: null },
         delayMs,
         duplicate,
         drop: false,
       };
     }
 
-    // 3. Ghost sweep / alarm firing.
     if (roll < 0.28) {
       const jump = this.rng.nextFloat() < 0.4 ? GHOST_GRACE_MS + 5_000 : 16_000;
       return {
-        command: { type: "timer-fired", livePlayerIds: this.liveIds() },
+        command: { type: "TimerFired", timerId: null, livePlayerIds: this.liveIds(), roomId: null },
         delayMs: jump,
         duplicate,
         drop: false,
       };
     }
 
-    // Phase-specific workloads + adversarial inputs.
     if (state.phase === "lobby") {
       if (roll < 0.45) {
         const packId = this.rng.nextFloat() < 0.12 ? "unknown-pack-xyz" : this.randomPackId();
         return {
-          command: { type: "pack-vote", senderId: anySeat, packId },
+          command: { type: "PackVote", senderId: anySeat, packId, roomId: null },
           delayMs,
           duplicate,
           drop,
@@ -171,7 +164,7 @@ export class ChaosGenerator {
       }
       if (roll < 0.52) {
         return {
-          command: { type: "pack-vote-resolve" },
+          command: { type: "PackVoteResolve", roomId: null },
           delayMs: this.rng.nextFloat() < 0.5 ? 16_000 : 200,
           duplicate,
           drop,
@@ -179,17 +172,18 @@ export class ChaosGenerator {
       }
       if (roll < 0.62) {
         const sender = this.rng.nextFloat() < 0.25 ? anySeat : hostId;
-        const mode = this.rng.nextFloat() < 0.5 ? "versus" : "coop";
-        const timer = this.rng.nextFloat() < 0.5 ? "blitz" : "stopwatch";
         return {
           command: {
-            type: "set-config",
+            type: "SetConfig",
             senderId: sender,
             config: {
-              mode,
-              timer,
+              mode: this.rng.nextFloat() < 0.5 ? "versus" : "coop",
+              timer: this.rng.nextFloat() < 0.5 ? "blitz" : "stopwatch",
               timeLimitSec: this.rng.nextFloat() < 0.5 ? 60 : 90,
               hints: this.rng.nextFloat() < 0.5,
+              strikes: null,
+              clearStrikes: false,
+              modifier: null,
             },
           },
           delayMs,
@@ -199,13 +193,13 @@ export class ChaosGenerator {
       }
       if (roll < 0.72) {
         const team = this.rng.nextFloat() < 0.1 ? "purple" : this.rng.nextFloat() < 0.5 ? "red" : "blue";
-        const target = this.rng.nextFloat() < 0.3 ? anySeat : undefined;
+        const target = this.rng.nextFloat() < 0.3 ? anySeat : null;
         return {
           command: {
-            type: "set-team",
+            type: "SetTeam",
             senderId: anySeat,
             team,
-            ...(target ? { targetPlayerId: target } : {}),
+            targetPlayerId: target,
           },
           delayMs,
           duplicate,
@@ -214,7 +208,7 @@ export class ChaosGenerator {
       }
       if (roll < 0.77) {
         return {
-          command: { type: "balance-teams", senderId: this.rng.nextFloat() < 0.25 ? anySeat : hostId },
+          command: { type: "BalanceTeams", senderId: this.rng.nextFloat() < 0.25 ? anySeat : hostId },
           delayMs,
           duplicate,
           drop,
@@ -224,14 +218,13 @@ export class ChaosGenerator {
         const sender = this.rng.nextFloat() < 0.15 ? anySeat : hostId;
         let packId = state.chosenPackId ?? this.randomPackId();
         let order = this.randomOrder(packId);
-        // Adversarial start mutations.
         const adv = this.rng.nextFloat();
         if (adv < 0.08) {
           packId = "nonexistent-pack";
         } else if (adv < 0.16 && order.length >= 1) {
-          order = [order[0]!, order[0]!]; // duplicate order
+          order = [order[0]!, order[0]!];
         } else if (adv < 0.24) {
-          order = ["__bogus_feature__"]; // invalid feature ID
+          order = ["__bogus_feature__"];
         } else if (adv < 0.28) {
           order = [];
         } else {
@@ -239,14 +232,19 @@ export class ChaosGenerator {
         }
         return {
           command: {
-            type: "start",
+            type: "Start",
             senderId: sender,
             packId,
             order,
+            hints: null,
             config: {
               mode: this.rng.nextFloat() < 0.5 ? "versus" : "coop",
               timer: this.rng.nextFloat() < 0.5 ? "blitz" : "stopwatch",
               timeLimitSec: this.rng.nextFloat() < 0.5 ? 60 : 90,
+              hints: null,
+              strikes: null,
+              clearStrikes: false,
+              modifier: null,
             },
           },
           delayMs,
@@ -255,7 +253,7 @@ export class ChaosGenerator {
         };
       }
       return {
-        command: { type: "vote-lobby", senderId: anySeat },
+        command: { type: "VoteLobby", senderId: anySeat },
         delayMs,
         duplicate,
         drop,
@@ -266,9 +264,10 @@ export class ChaosGenerator {
       const target =
         state.orderIndex !== null ? (state.order[state.orderIndex] ?? state.order[0]!) : state.order[0]!;
       if (roll < 0.36) {
-        const fid = this.rng.nextFloat() < 0.15 ? "__invalid__" : this.rng.nextFloat() < 0.5 ? target : this.pick(state.order);
+        const fid =
+          this.rng.nextFloat() < 0.15 ? "__invalid__" : this.rng.nextFloat() < 0.5 ? target : this.pick(state.order);
         return {
-          command: { type: "guess", senderId: anySeat, featureId: fid },
+          command: { type: "Guess", senderId: anySeat, featureId: fid },
           delayMs,
           duplicate,
           drop,
@@ -283,28 +282,25 @@ export class ChaosGenerator {
         if (fRoll < 0.55) {
           fid = target;
         } else if (fRoll < 0.72 && state.found.length > 0) {
-          // Duplicate hit on already-found feature
           fid = this.pick(state.found);
         } else if (fRoll < 0.85 && this.staleFeaturePool.length > 0) {
-          // Stale feature from prior round
           fid = this.pick(this.staleFeaturePool);
         } else if (fRoll < 0.93) {
-          // Completely bogus feature id
           fid = "__not_in_order__";
         } else {
           fid = this.pick(state.order);
         }
-        const lockoutMs = this.rng.nextFloat() < 0.2 ? 999_999 : this.rng.nextFloat() < 0.3 ? 1_500 : undefined;
+        const lockoutMs = this.rng.nextFloat() < 0.2 ? 999_999 : this.rng.nextFloat() < 0.3 ? 1_500 : null;
         return {
           command: {
-            type: "verdict",
+            type: "Verdict",
             senderId: sender,
             outcome: {
               featureId: fid,
               byPlayer,
               correct,
               remaining: Math.max(0, state.order.length - state.found.length),
-              ...(lockoutMs !== undefined ? { lockoutMs } : {}),
+              lockoutMs,
             },
           },
           delayMs,
@@ -319,7 +315,7 @@ export class ChaosGenerator {
             ? state.order.length + 2
             : Math.min(state.order.length - 1, Math.floor(this.rng.nextFloat() * state.order.length));
         return {
-          command: { type: "advance", senderId: sender, index: nextIdx },
+          command: { type: "Advance", senderId: sender, index: nextIdx },
           delayMs,
           duplicate,
           drop,
@@ -328,10 +324,11 @@ export class ChaosGenerator {
       if (roll < 0.85) {
         return {
           command: {
-            type: "win",
+            type: "Win",
             senderId: this.rng.nextFloat() < 0.15 ? anySeat : hostId,
             seconds: 12,
             guesses: state.found.length,
+            roomId: null,
           },
           delayMs,
           duplicate,
@@ -340,7 +337,7 @@ export class ChaosGenerator {
       }
       if (roll < 0.91) {
         return {
-          command: { type: "blitz-timeout" },
+          command: { type: "BlitzTimeout", roomId: null },
           delayMs: this.rng.nextFloat() < 0.4 ? 120_000 : 100,
           duplicate,
           drop,
@@ -348,24 +345,23 @@ export class ChaosGenerator {
       }
       if (roll < 0.96) {
         return {
-          command: { type: "vote-lobby", senderId: anySeat },
+          command: { type: "VoteLobby", senderId: anySeat },
           delayMs,
           duplicate,
           drop,
         };
       }
       return {
-        command: { type: "lobby", senderId: this.rng.nextFloat() < 0.2 ? anySeat : hostId },
+        command: { type: "Lobby", senderId: this.rng.nextFloat() < 0.2 ? anySeat : hostId },
         delayMs,
         duplicate,
         drop,
       };
     }
 
-    // Victory phase
     if (roll < 0.55) {
       return {
-        command: { type: "lobby", senderId: this.rng.nextFloat() < 0.2 ? anySeat : hostId },
+        command: { type: "Lobby", senderId: this.rng.nextFloat() < 0.2 ? anySeat : hostId },
         delayMs,
         duplicate,
         drop,
@@ -373,7 +369,7 @@ export class ChaosGenerator {
     }
     if (roll < 0.78) {
       return {
-        command: { type: "vote-lobby", senderId: anySeat },
+        command: { type: "VoteLobby", senderId: anySeat },
         delayMs,
         duplicate,
         drop,
@@ -382,10 +378,12 @@ export class ChaosGenerator {
     const packId = this.randomPackId();
     return {
       command: {
-        type: "start",
+        type: "Start",
         senderId: hostId,
         packId,
         order: this.randomOrder(packId),
+        hints: null,
+        config: null,
       },
       delayMs,
       duplicate,

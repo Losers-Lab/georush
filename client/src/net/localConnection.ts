@@ -1,47 +1,58 @@
 import {
-  createInitialRoomState,
-  reduce,
-  type Rng,
+  tsGameCore,
+  type CoreRoundConfigPatch,
+  type GameCore,
   type RoomCommand,
   type RoomEffect,
   type RoomState,
 } from "../../../shared/core/index.ts";
+import { PACK_IDS } from "../../../shared/pack-manifest.ts";
 import type { ClientMessage, ServerMessage } from "../../../shared/protocol";
 import type { RoundConfig } from "../../../shared/roundConfig";
 import { randomSeed } from "../game/shuffle";
 import { dispatchMessage, type Connection, type ConnectionHandlers } from "./connection";
 
-function createLocalRng(): Rng {
-  const nextUint32 = (): number => randomSeed();
+function toConfigPatch(raw: Partial<RoundConfig>): CoreRoundConfigPatch {
   return {
-    nextUint32,
-    nextFloat: () => nextUint32() / 4294967296,
+    mode: typeof raw.mode === "string" ? raw.mode : null,
+    timer: typeof raw.timer === "string" ? raw.timer : null,
+    timeLimitSec:
+      typeof raw.timeLimitSec === "number" && Number.isFinite(raw.timeLimitSec)
+        ? raw.timeLimitSec
+        : null,
+    hints: typeof raw.hints === "boolean" ? raw.hints : null,
+    strikes: typeof raw.strikes === "number" && Number.isFinite(raw.strikes) ? raw.strikes : null,
+    clearStrikes: raw.strikes === null,
+    modifier: typeof raw.modifier === "string" ? raw.modifier : null,
   };
 }
 
 /**
- * In-browser loopback that delegates all game state transitions to the pure
- * deterministic core (`shared/core/`), executing returned effects via a
- * microtask outbox and a local blitz timeout timer.
+ * In-browser loopback delegating all game state transitions through the single
+ * opaque `GameCore` entrypoint (`shared/core/index.ts`).
  */
 export class LocalConnection implements Connection {
   readonly kind = "local" as const;
 
   private readonly handlers: ConnectionHandlers;
   private readonly playerId: string;
-  private readonly rng: Rng = createLocalRng();
-  private state: RoomState | null = createInitialRoomState();
+  private readonly core: GameCore;
+  private state: RoomState | null;
   private outbox: ServerMessage[] = [];
   private closed = false;
   private blitzTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(handlers: ConnectionHandlers, name: string) {
+  constructor(handlers: ConnectionHandlers, name: string, core: GameCore = tsGameCore) {
     this.handlers = handlers;
     this.playerId = crypto.randomUUID();
+    this.core = core;
+    this.state = core.initialState(randomSeed());
     this.dispatch({
-      type: "join",
+      type: "Join",
       playerId: this.playerId,
       name,
+      avatar: null,
+      roomId: null,
     });
   }
 
@@ -52,64 +63,76 @@ export class LocalConnection implements Connection {
     switch (message.t) {
       case "hello":
         this.dispatch({
-          type: "join",
+          type: "Join",
           playerId: this.playerId,
           name: message.name,
-          avatar: message.avatar,
+          avatar: typeof message.avatar === "string" ? message.avatar : null,
+          roomId: null,
         });
         break;
       case "ping":
         this.enqueue({ t: "pong" });
         break;
-      case "start":
+      case "start": {
+        const rawConfig = (message as { config?: Partial<RoundConfig> }).config;
         this.dispatch({
-          type: "start",
+          type: "Start",
           senderId: this.playerId,
           packId: message.packId,
           order: message.order,
-          hints: message.hints,
-          config: (message as { config?: Partial<RoundConfig> }).config,
+          hints: typeof message.hints === "boolean" ? message.hints : null,
+          config: rawConfig ? toConfigPatch(rawConfig) : null,
         });
         break;
+      }
       case "guess":
         this.dispatch({
-          type: "guess",
+          type: "Guess",
           senderId: this.playerId,
           featureId: message.featureId,
         });
         break;
-      // Solo play has nobody to show a pointer to.
       case "cursor":
         break;
       case "verdict":
         this.dispatch({
-          type: "verdict",
+          type: "Verdict",
           senderId: this.playerId,
-          outcome: message.outcome,
+          outcome: {
+            featureId: message.outcome.featureId,
+            byPlayer: message.outcome.byPlayer,
+            correct: message.outcome.correct,
+            remaining: message.outcome.remaining,
+            lockoutMs:
+              typeof message.outcome.lockoutMs === "number" &&
+              Number.isFinite(message.outcome.lockoutMs)
+                ? message.outcome.lockoutMs
+                : null,
+          },
         });
         break;
       case "advance":
         this.dispatch({
-          type: "advance",
+          type: "Advance",
           senderId: this.playerId,
           index: message.index,
         });
         break;
       case "win":
         this.dispatch({
-          type: "win",
+          type: "Win",
           senderId: this.playerId,
           seconds: message.seconds,
           guesses: message.guesses,
+          roomId: null,
         });
         break;
       case "lobby":
-        this.dispatch({ type: "lobby", senderId: this.playerId });
+        this.dispatch({ type: "Lobby", senderId: this.playerId });
         break;
       case "vote-lobby":
-        this.dispatch({ type: "vote-lobby", senderId: this.playerId });
+        this.dispatch({ type: "VoteLobby", senderId: this.playerId });
         break;
-      // Solo has Start and the dice button; nominations are a crowd feature.
       case "pack-vote":
       case "pack-vote-resolve":
       case "set-team":
@@ -117,13 +140,13 @@ export class LocalConnection implements Connection {
         break;
       case "set-config":
         this.dispatch({
-          type: "set-config",
+          type: "SetConfig",
           senderId: this.playerId,
-          config: message.config,
+          config: toConfigPatch(message.config),
         });
         break;
       case "blitz-timeout":
-        this.dispatch({ type: "blitz-timeout" });
+        this.dispatch({ type: "BlitzTimeout", roomId: null });
         break;
     }
   }
@@ -139,9 +162,10 @@ export class LocalConnection implements Connection {
     if (this.closed || this.state === null) {
       return;
     }
-    const result = reduce(this.state, command, {
+    const result = this.core.reduce(this.state, command, {
       nowMs: Date.now(),
-      rng: this.rng,
+      validPackIds: PACK_IDS,
+      packFeatureIds: null,
     });
     this.state = result.state;
     this.applyEffects(result.effects);
@@ -150,29 +174,29 @@ export class LocalConnection implements Connection {
   private applyEffects(effects: readonly RoomEffect[]): void {
     for (const effect of effects) {
       switch (effect.type) {
-        case "send":
+        case "Send":
           if (effect.toPlayerId === this.playerId) {
             this.enqueue(effect.message);
           }
           break;
-        case "broadcast":
+        case "Broadcast":
           if (effect.exceptPlayerId !== this.playerId) {
             this.enqueue(effect.message);
           }
           break;
-        case "schedule-timer":
+        case "ScheduleTimer":
           if (effect.id === "blitz-timeout") {
             this.scheduleBlitz(effect.atMs);
           }
           break;
-        case "cancel-timer":
+        case "CancelTimer":
           if (effect.id === "blitz-timeout") {
             this.clearBlitzTimer();
           }
           break;
-        case "persist":
-        case "teardown":
-        case "log":
+        case "Persist":
+        case "Teardown":
+        case "Log":
           break;
       }
     }
@@ -183,7 +207,7 @@ export class LocalConnection implements Connection {
     const delay = Math.max(0, atMs - Date.now());
     this.blitzTimer = setTimeout(() => {
       this.blitzTimer = null;
-      this.dispatch({ type: "blitz-timeout" });
+      this.dispatch({ type: "BlitzTimeout", roomId: null });
     }, delay);
   }
 

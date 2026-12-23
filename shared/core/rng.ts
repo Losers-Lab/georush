@@ -1,57 +1,75 @@
 /**
- * Pure, deterministic RNG and vote-math primitives for the GeoRush core.
- * Zero host I/O, zero Math.random, zero crypto.
+ * Internal pure, data-only RNG and vote-math helpers for shared/core/.
+ * Advances an explicit uint32 `rngState` value — zero callbacks, zero I/O.
  */
+import type { TeamId } from "../roundConfig.ts";
 
-export interface Rng {
-  /** Uniform float in [0, 1). */
-  nextFloat(): number;
-  /** Uniform unsigned 32-bit integer in [0, 0xffffffff]. */
-  nextUint32(): number;
-}
-
-/** Shared seeded PRNG — mulberry32 algorithm matching client/src/game/shuffle.ts. */
-export function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-export function createRng(seed: number): Rng {
-  const next = mulberry32(seed);
-  return {
-    nextFloat: () => next(),
-    nextUint32: () => (next() * 4294967296) >>> 0,
-  };
-}
-
-export function seededShuffle<T>(items: readonly T[], rng: Rng): T[] {
-  const out = items.slice();
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(rng.nextFloat() * (i + 1));
-    [out[i], out[j]] = [out[j]!, out[i]!];
+/** Returns a deterministic sorted shallow copy of a plain record. */
+export function sortedRecord<V>(record: Readonly<Record<string, V>>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const key of Object.keys(record).sort()) {
+    out[key] = record[key]!;
   }
   return out;
 }
 
-/**
- * One ticket per nomination: repeated entries carry the weight, so a pack
- * three players picked is three times as likely as a single pick. The caller
- * supplies randomness (unit interval), keeping this deterministic to test.
- */
-export function pickTicket<T>(tickets: readonly T[], random: () => number): T {
-  if (tickets.length === 0) {
-    throw new Error("pickTicket needs at least one ticket");
-  }
-  const index = Math.min(tickets.length - 1, Math.floor(random() * tickets.length));
-  return tickets[index]!;
+/** Pure mulberry32 step: returns [outputUint32, nextRngState]. */
+export function stepRngUint32(rngState: number): readonly [number, number] {
+  const nextState = ((rngState >>> 0) + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(nextState ^ (nextState >>> 15), 1 | nextState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  const output = (t ^ (t >>> 14)) >>> 0;
+  return [output, nextState];
 }
 
-/** Unanimous consent: every present seat has voted. Empty rooms never pass. */
-export function isUnanimous(votes: ReadonlySet<string>, playerIds: readonly string[]): boolean {
-  return playerIds.length > 0 && playerIds.every((id) => votes.has(id));
+/** Pure float step in [0, 1): returns [outputFloat, nextRngState]. */
+export function stepRngFloat(rngState: number): readonly [number, number] {
+  const [output, nextState] = stepRngUint32(rngState);
+  return [output / 4294967296, nextState];
+}
+
+/** Pure weighted ticket pick: returns [chosenTicket, nextRngState]. */
+export function pickTicketPure<T>(tickets: readonly T[], rngState: number): readonly [T, number] {
+  if (tickets.length === 0) {
+    throw new Error("pickTicketPure needs at least one ticket");
+  }
+  const [f, nextState] = stepRngFloat(rngState);
+  const index = Math.min(tickets.length - 1, Math.floor(f * tickets.length));
+  return [tickets[index]!, nextState];
+}
+
+/** Pure team balancer: sorts playerIds first so output is order-independent. */
+export function balanceTeamsPure(
+  playerIds: readonly string[],
+  rngState: number,
+): readonly [Record<string, TeamId>, number] {
+  const shuffled = [...playerIds].sort();
+  let state = rngState >>> 0;
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const [f, nextState] = stepRngFloat(state);
+    state = nextState;
+    const j = Math.floor(f * (i + 1));
+    const tmp = shuffled[i]!;
+    shuffled[i] = shuffled[j]!;
+    shuffled[j] = tmp;
+  }
+  const unsorted: Record<string, TeamId> = {};
+  const redCount = Math.ceil(shuffled.length / 2);
+  for (let idx = 0; idx < shuffled.length; idx++) {
+    unsorted[shuffled[idx]!] = idx < redCount ? "red" : "blue";
+  }
+  return [sortedRecord(unsorted), state];
+}
+
+/** Unanimous consent over plain arrays (zero Set allocation). */
+export function isUnanimousList(votes: readonly string[], playerIds: readonly string[]): boolean {
+  if (playerIds.length === 0) {
+    return false;
+  }
+  for (const id of playerIds) {
+    if (!votes.includes(id)) {
+      return false;
+    }
+  }
+  return true;
 }

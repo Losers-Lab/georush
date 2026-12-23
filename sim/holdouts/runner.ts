@@ -12,11 +12,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  createRng,
-  decodePersistedState,
-  view,
+  tsGameCore,
   type RoomState,
 } from "../../shared/core/index.ts";
+import { assertPlainJsonBoundary, deepFreeze } from "../dst/boundary.ts";
 import { VirtualClock } from "../dst/clock.ts";
 import { loadPackFeatureIds } from "../dst/packs.ts";
 import {
@@ -51,12 +50,18 @@ function parseArgs(argv: string[]) {
 
 async function readStoredRoomState(
   roomState: TwinDurableObjectState | null,
+  fallbackSeed: number,
 ): Promise<RoomState | null> {
   if (!roomState) {
     return null;
   }
   const raw = await roomState.storage.get<Record<string, unknown>>("room");
-  return raw ? decodePersistedState(raw) : null;
+  if (!raw) {
+    return null;
+  }
+  const decoded = deepFreeze(tsGameCore.decodePersistedState(raw, fallbackSeed));
+  assertPlainJsonBoundary(decoded, "holdout.roomState");
+  return decoded;
 }
 
 async function runScenario(
@@ -68,7 +73,7 @@ async function runScenario(
   const clock = new VirtualClock(startMs);
   const twin = await createWorkerTwinEnv({
     clock,
-    rng: createRng(seed),
+    initialRngSeed: seed,
     openRooms: scenario.openRooms ?? "true",
     discordBotToken: scenario.discordBotToken,
     kvMode: scenario.kvFault ?? "ok",
@@ -104,7 +109,7 @@ async function runScenario(
       await twin.advanceAlarmsTo(Math.max(clock.nowMs, startMs + action.atMs));
     }
 
-    const beforeState = await readStoredRoomState(primaryRoomState);
+    const beforeState = await readStoredRoomState(primaryRoomState, seed);
     const phaseBefore = beforeState?.phase ?? "none";
     const stepErrors: string[] = [];
 
@@ -200,7 +205,7 @@ async function runScenario(
     }
 
     const emittedMessages = drainAllMessages();
-    const afterState = await readStoredRoomState(primaryRoomState);
+    const afterState = await readStoredRoomState(primaryRoomState, seed);
     if (i === 0) {
       initialState = afterState;
     }
@@ -226,13 +231,13 @@ async function runScenario(
       emittedMessages,
       phaseBefore,
       phaseAfter,
-      uiSnapshot: afterState ? view(afterState, afterState.hostId, clock.nowMs) : null,
+      uiSnapshot: afterState ? tsGameCore.view(afterState, afterState.hostId, clock.nowMs) : null,
       errors: stepErrors,
     });
     topErrors.push(...stepErrors);
   }
 
-  const finalState = await readStoredRoomState(primaryRoomState);
+  const finalState = await readStoredRoomState(primaryRoomState, seed);
   return {
     scenarioId: scenario.id,
     title: scenario.title,

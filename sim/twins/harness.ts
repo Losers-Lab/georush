@@ -6,7 +6,7 @@
  * in-memory twins for Cloudflare DO/LIMITS_KV and Discord SDK/OAuth.
  */
 import assert from "node:assert/strict";
-import { GHOST_GRACE_MS, createRng } from "../../shared/core/index.ts";
+import { GHOST_GRACE_MS } from "../../shared/core/index.ts";
 import { PING_MESSAGE, PONG_MESSAGE, type ServerMessage } from "../../shared/protocol.ts";
 import { VirtualClock } from "../dst/clock.ts";
 import { loadPackFeatureIds } from "../dst/packs.ts";
@@ -36,7 +36,7 @@ async function main(): Promise<void> {
 
   await scenario("GameRoom routing, hello/welcome, ping/pong hibernation auto-response, full round + win", async () => {
     const clock = new VirtualClock(1_700_000_000_000);
-    const twin = await createWorkerTwinEnv({ clock, rng: createRng(101), packFeatureIds });
+    const twin = await createWorkerTwinEnv({ clock, initialRngSeed: 101, packFeatureIds });
 
     const health = await twin.worker.fetch(new Request("https://georush.test/api/health"), twin.env);
     assert.equal(health.status, 200);
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
     const clock = new VirtualClock(1_700_000_000_000);
     const twin = await createWorkerTwinEnv({
       clock,
-      rng: createRng(202),
+      initialRngSeed: 202,
       discordBotToken: "bot-secret",
       discordClientId: "app-1",
       discordClientSecret: "secret-1",
@@ -178,7 +178,7 @@ async function main(): Promise<void> {
 
   await scenario("LIMITS_KV capacity gate, 4002 reject, existing room joiner allowed, KV fault resilience, broker TTL sweep & release", async () => {
     const clock = new VirtualClock(1_700_000_000_000);
-    const twin = await createWorkerTwinEnv({ clock, rng: createRng(303), packFeatureIds });
+    const twin = await createWorkerTwinEnv({ clock, initialRngSeed: 303, packFeatureIds });
     await twin.kv.set("limits", JSON.stringify({ maxRooms: 1 }));
 
     const r1 = await twin.connectRoom("open:AAA234", "p1");
@@ -203,14 +203,14 @@ async function main(): Promise<void> {
     // Transient KV 5xx/timeout/empty/stale do not crash broker admission
     for (const mode of ["rate-limit", "error-5xx", "timeout", "empty", "stale"] as const) {
       const c2 = new VirtualClock(1_700_000_000_000);
-      const t2 = await createWorkerTwinEnv({ clock: c2, rng: createRng(304), kvMode: mode, packFeatureIds });
+      const t2 = await createWorkerTwinEnv({ clock: c2, initialRngSeed: 304, kvMode: mode, packFeatureIds });
       const res = await t2.connectRoom("open:CCC234", "p1");
       assert.equal(res.clientWs?.closeInfo, null, `KV mode "${mode}" should fail open cleanly`);
     }
 
     // Broker TTL sweep expires orphaned room after >30m
     const c3 = new VirtualClock(1_700_000_000_000);
-    const t3 = await createWorkerTwinEnv({ clock: c3, rng: createRng(305), packFeatureIds });
+    const t3 = await createWorkerTwinEnv({ clock: c3, initialRngSeed: 305, packFeatureIds });
     await t3.kv.set("limits", "1");
     await t3.connectRoom("open:DDD234", "p1");
     c3.advanceBy(31 * 60_000);
@@ -220,7 +220,7 @@ async function main(): Promise<void> {
 
   await scenario("Mid-round reconnect state restoration (found, heat, tallies, foundBy, host reclaim)", async () => {
     const clock = new VirtualClock(1_700_000_000_000);
-    const twin = await createWorkerTwinEnv({ clock, rng: createRng(404), packFeatureIds });
+    const twin = await createWorkerTwinEnv({ clock, initialRngSeed: 404, packFeatureIds });
     const order = packFeatureIds["continents"]!.slice(0, 3);
 
     const a1 = await twin.connectRoom("open:REC234", "alice");
@@ -254,7 +254,7 @@ async function main(): Promise<void> {
 
   await scenario("Virtual-clock DO alarms: hello timeout (4001), pack-vote roll without nudge, blitz timeout, ghost eviction", async () => {
     const clock = new VirtualClock(1_700_000_000_000);
-    const twin = await createWorkerTwinEnv({ clock, rng: createRng(505), packFeatureIds });
+    const twin = await createWorkerTwinEnv({ clock, initialRngSeed: 505, packFeatureIds });
 
     // 1. Hello timeout closes pending socket with 4001
     const mute = await twin.connectRoom("open:AHM234", "mute");
