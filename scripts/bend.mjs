@@ -58,15 +58,51 @@ switch (cmd) {
       "--verdict",
     ]);
     break;
-  case "build":
-    fs.mkdirSync(path.join(ROOT, "bend-core", "dist"), { recursive: true });
-    runCompose("bend", "bend", [
-      "bend",
-      "bend-core/exports.bend",
-      "-o",
-      "bend-core/dist/core.mjs",
-    ]);
+  case "build": {
+    const distDir = path.join(ROOT, "bend-core", "dist");
+    fs.mkdirSync(distDir, { recursive: true });
+    const dtsPath = path.join(distDir, "core.d.mts");
+    const dts = [
+      "export type BendNode = { readonly $: string; readonly [key: string]: unknown };",
+      "declare const core: {",
+      "  initial_state(rngSeed: number): BendNode;",
+      "  reduce(state: BendNode, command: BendNode, env: BendNode): BendNode;",
+      "  view(state: BendNode, playerId: BendNode, nowMs: BendNode): BendNode;",
+      "  encode_snapshot(state: BendNode, nowMs: BendNode, withOrder: boolean): BendNode;",
+      "  decode_snapshot(snapshot: BendNode, priorOrder: BendNode, rngSeed: number): BendNode;",
+      "};",
+      "export default core;",
+      "",
+    ].join("\n");
+    const result = spawnSync(
+      "docker",
+      [
+        "compose",
+        "--profile",
+        "bend",
+        "run",
+        "--rm",
+        ...(process.platform !== "win32" && typeof process.getuid === "function"
+          ? ["--user", `${process.getuid()}:${process.getgid()}`]
+          : []),
+        "bend",
+        "bend",
+        "bend-core/exports.bend",
+        "-o",
+        "bend-core/dist/core.mjs",
+      ],
+      { cwd: ROOT, stdio: "inherit" },
+    );
+    if (result.error) {
+      console.error(`Failed to execute docker: ${result.error.message}`);
+      process.exit(1);
+    }
+    if ((result.status ?? 1) === 0) {
+      fs.writeFileSync(dtsPath, dts, "utf8");
+    }
+    process.exit(result.status ?? 1);
     break;
+  }
   default:
     console.error(
       `Unknown bend subcommand "${cmd}". Expected: version | guide | base | check | verdict | build`,
